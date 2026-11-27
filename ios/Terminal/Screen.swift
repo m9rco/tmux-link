@@ -93,7 +93,6 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
   private let status = UILabel()
   private let latency = UILabel()
   private let statusBar = UIStackView()
-  private let reconnectButton = UIButton(type: .system)
   private weak var navigationStatus: TerminalNavigationStatus?
   private var island: IslandReporting?
   private var activityState = TerminalActivityState()
@@ -109,6 +108,7 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
   private var resumedAt: Date?
   private var verifyingConnection = false
   private var previouslyConnected = false
+  private var connectedAt: Date?
   // The worker holds at most one frame while WebKit is suspended. Socket
   // backpressure keeps further output on the transport until the view resumes.
   private final class DisplayFrame {
@@ -216,14 +216,7 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
     transportBadge.font = .monospacedSystemFont(ofSize: 11, weight: .semibold)
     transportBadge.textColor = .secondaryLabel
     let bar = statusBar
-    reconnectButton.configuration = .plain()
-    reconnectButton.configuration?.title = "重连"
-    reconnectButton.accessibilityIdentifier = "terminal.reconnect"
-    reconnectButton.accessibilityLabel = "重新连接此会话"
-    reconnectButton.addTarget(self, action: #selector(retryManually), for: .touchUpInside)
-    reconnectButton.isHidden = true
-    reconnectButton.configuration?.contentInsets = .init(top: 12, leading: 10, bottom: 12, trailing: 10)
-    [status, transportBadge, latency, reconnectButton].forEach(bar.addArrangedSubview)
+    [status, transportBadge, latency].forEach(bar.addArrangedSubview)
     bar.alignment = .center
     bar.spacing = 10
     bar.isLayoutMarginsRelativeArrangement = true
@@ -651,8 +644,6 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
     if let retryTask {
       retryTask.cancel()
       self.retryTask = nil
-      retryCount = max(0, retryCount - 1)
-      reconnectButton.isHidden = false
     }
     displayDeadline?.invalidate()
     displayDeadline = nil
@@ -766,7 +757,7 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
       close(reader)
       close(worker)
       recoveryEnabled = false
-      finish(error.localizedDescription)
+      finish(error.localizedDescription, recoverable: false)
       return
     }
     let hasIdentity = connection.identity != nil
@@ -895,6 +886,7 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
     activityState.mtls = hasIdentity
     activityState.observedAt = observedAt
     if phase == .ready {
+      if !ready { connectedAt = Date() }
       ready = true
       previouslyConnected = true
       if recoveryEnabled, !backgrounded { checkResumedConnection() }
@@ -1030,7 +1022,7 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
       }
     }
   }
-  private func finish(_ message: String) {
+  private func finish(_ message: String, recoverable: Bool = true) {
     guard active, !completed else { return }
     generation += 1
     completed = true
@@ -1040,18 +1032,40 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
     resumedAt = nil
     statusBar.directionalLayoutMargins.top = 5 + max(view.safeAreaInsets.top, 20)
     statusBar.isHidden = false
-    reconnectButton.isHidden = false
     navigationStatus?.update(nil)
     expiry?.invalidate()
     island?.end()
     island = nil
+    lastFailure = Self.localizedFailure(message)
     status.textColor = .systemOrange
-    status.text = "○  " + message
+    status.text = "○  " + lastFailure
     latency.text = nil
     latency.accessibilityLabel = nil
     transportBadge.text = nil
     disconnect()
+    // A long-lived connection starts its next recovery from a fresh backoff;
+    // a link that drops right after connecting keeps backing off.
+    if let connectedAt, Date().timeIntervalSince(connectedAt) >= 5 { retryCount = 0 }
+    connectedAt = nil
+    recoveryEnabled = recoverable
     scheduleRecovery()
+  }
+
+  nonisolated static func localizedFailure(_ message: String) -> String {
+    switch message.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+    case "disconnected", "connection closed", "closed", "connection reset by peer", "broken pipe":
+      return "连接已断开"
+    case "connection refused":
+      return "连接被拒绝"
+    case "connection timed out", "timed out", "timeout":
+      return "连接超时"
+    case "network is unreachable", "no route to host":
+      return "网络不可达"
+    case "not connected":
+      return "尚未连接"
+    default:
+      return message
+    }
   }
 
   nonisolated static func sameSession(_ original: RemoteSession, _ current: RemoteSession) -> Bool {
@@ -1067,21 +1081,16 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
     return original.name == current.name
   }
 
-  @objc private func retryManually() {
-    retryCount = 0
-    recoveryEnabled = false
-    scheduleRecovery(manual: true)
-  }
+  private static let recoveryDelays: [UInt64] = [0, 1, 3, 5, 8, 13, 20, 30]
+  private var lastFailure = "连接已断开"
 
-  private func scheduleRecovery(manual: Bool = false) {
-    let delays: [UInt64] = [0, 1, 3]
-    guard active, completed, !backgrounded, retryTask == nil,
-          manual || (recoveryEnabled && retryCount < delays.count) else { return }
+  private func scheduleRecovery() {
+    guard active, completed, !backgrounded, retryTask == nil, recoveryEnabled else { return }
     let attempt = generation
-    let delay = manual ? 0 : delays[retryCount]
-    if !manual { retryCount += 1 }
-    status.text = "◌  正在恢复会话"
-    reconnectButton.isHidden = true
+    let delay = Self.recoveryDelays[min(retryCount, Self.recoveryDelays.count - 1)]
+    retryCount += 1
+    status.textColor = .secondaryLabel
+    status.text = "◌  " + lastFailure + "，正在自动重连"
     retryTask = Task { [weak self, client, session] in
       do {
         try await Task.sleep(nanoseconds: delay * 1_000_000_000)
@@ -1098,8 +1107,7 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
       } catch {
         guard let self, !Task.isCancelled, active, generation == attempt else { return }
         retryTask = nil
-        reconnectButton.isHidden = false
-        status.text = "○  " + error.localizedDescription
+        lastFailure = Self.localizedFailure(error.localizedDescription)
         scheduleRecovery()
         return
       }

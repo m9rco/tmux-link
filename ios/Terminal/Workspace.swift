@@ -537,7 +537,6 @@ private struct Sessions: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   let client: ClientProfile
   @StateObject private var directory = SessionListModel()
-  @State private var search = ""
   @State private var showingAdvisor = false
   @State private var managedSession: RemoteSession?
   @State private var pendingSelection: AdvisorSelection?
@@ -548,6 +547,7 @@ private struct Sessions: View {
     onScreen && workspaceAvailable && !showingAdvisor && managedSession == nil && pendingSelection == nil && advisorDestination == nil
   }
   private var polling: Bool { observing && directory.activityPollInterval != nil }
+  private var retrying: Bool { observing && directory.failure != nil }
 
   private var advisorNotice: String? {
     if directory.loading && directory.sessions.isEmpty { return "正在读取会话…" }
@@ -556,7 +556,6 @@ private struct Sessions: View {
   }
 
   var body: some View {
-    let visibleSessions = directory.matching(search)
     List {
       Section {
         Button { showingAdvisor = true } label: {
@@ -567,19 +566,14 @@ private struct Sessions: View {
       Section {
         if directory.loading && directory.sessions.isEmpty {
           ProgressView("正在读取会话…")
-        } else if let failure = directory.failure {
-          Text(failure).font(.callout).textSelection(.enabled)
-          if directory.sessions.isEmpty {
+        } else if directory.sessions.isEmpty {
+          if directory.failure != nil {
             NavigationLink("打开兼容终端") { TerminalView(client: client, session: nil) }
           } else {
-            Text("显示上次读取的会话").font(.caption).foregroundStyle(.secondary)
+            Text("暂无会话").foregroundStyle(.secondary)
           }
-        } else if directory.sessions.isEmpty {
-          Text("暂无会话").foregroundStyle(.secondary)
-        } else if visibleSessions.isEmpty {
-          Text("没有匹配的会话").foregroundStyle(.secondary)
         }
-        ForEach(visibleSessions) { session in
+        ForEach(directory.sessions) { session in
           let activity = observing ? directory.indicators[session.id] : nil
           HStack(spacing: 12) {
             NavigationLink {
@@ -623,7 +617,6 @@ private struct Sessions: View {
       }.listRowBackground(panel)
     }.scrollContentBackground(.hidden).background(ink).navigationTitle(client.name)
       .navigationBarTitleDisplayMode(.inline)
-      .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "名称或工作目录")
       .refreshable { await refresh() }
       .toolbar {
         Button { Task { await refresh() } } label: {
@@ -661,6 +654,16 @@ private struct Sessions: View {
         while !Task.isCancelled, let interval = directory.activityPollInterval {
           do { try await Task.sleep(for: interval) } catch { return }
           guard !Task.isCancelled else { return }
+          await refresh(quietly: true)
+        }
+      }
+      // The list never shows a stale-read banner. A failed refresh keeps the
+      // last rows on screen and quietly retries until the client answers.
+      .task(id: retrying) {
+        guard retrying else { return }
+        while !Task.isCancelled {
+          do { try await Task.sleep(for: .seconds(5)) } catch { return }
+          guard !Task.isCancelled, directory.failure != nil else { return }
           await refresh(quietly: true)
         }
       }
