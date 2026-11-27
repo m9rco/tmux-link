@@ -460,9 +460,15 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
     }
     actions += [
       UIAction(title: "粘贴", image: UIImage(systemName: "doc.on.clipboard")) { [weak self] _ in
-        guard let self, isCurrent(attempt), ready, !verifyingConnection, !backgrounded,
-              let text = UIPasteboard.general.string, !text.isEmpty else { return }
-        queueClipboardText(text)
+        guard let self, isCurrent(attempt), ready, !verifyingConnection, !backgrounded else { return }
+        // UIPasteboard.general.string makes iOS ask for paste permission on
+        // every cross-app paste. hasStrings is notification-free, and item
+        // providers load lazily through the same path as the keyboard button.
+        guard UIPasteboard.general.hasStrings else {
+          clipboardNotice("剪贴板没有可粘贴的文字")
+          return
+        }
+        pasteFromProviders(UIPasteboard.general.itemProviders)
       },
       UIAction(title: "选取并复制", image: UIImage(systemName: "text.cursor")) { [weak self] _ in
         self?.showSelection(snapshot.text, snapshot.offset)

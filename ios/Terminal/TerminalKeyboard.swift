@@ -178,19 +178,19 @@ final class TerminalKeyboardBar: UIView {
   var onPaste: (([NSItemProvider]) -> Void)?
   private var remoteButtons: [UIButton] = []
 
-  // UIPasteControl always draws a filled capsule of its own. Keeping one
-  // transparent over a plain SF Symbol gives a background-free icon while the
-  // system still performs the paste, so iOS never asks for paste permission.
+  // iOS only recognizes a paste from a visible, legible system control; a
+  // hidden UIPasteControl is rejected and falls back to the consent alert.
+  // Keep the real control visible and clear just its capsule background.
   private let pasteControl: UIPasteControl = {
     let config = UIPasteControl.Configuration()
     config.displayMode = .iconOnly
+    config.baseForegroundColor = .systemMint
+    config.baseBackgroundColor = .clear
     let control = UIPasteControl(configuration: config)
     control.accessibilityIdentifier = "terminal.keyboard.paste"
     control.accessibilityLabel = "粘贴剪贴板"
-    control.alpha = 0.02
     return control
   }()
-  private let pasteIcon = UIImageView(image: UIImage(systemName: "doc.on.clipboard"))
 
   init() {
     super.init(frame: .zero)
@@ -236,27 +236,7 @@ final class TerminalKeyboardBar: UIView {
     }
 
     // Paste and clear sit immediately to the right of the arrow cluster.
-    let slot = UIView()
-    slot.backgroundColor = .clear
-    slot.accessibilityIdentifier = "terminal.keyboard.paste.slot"
-    pasteIcon.contentMode = .center
-    pasteIcon.tintColor = .systemMint
-    pasteIcon.accessibilityIdentifier = "terminal.keyboard.paste.icon"
-    pasteIcon.translatesAutoresizingMaskIntoConstraints = false
-    slot.addSubview(pasteIcon)
-    pasteControl.translatesAutoresizingMaskIntoConstraints = false
-    slot.addSubview(pasteControl)
-    NSLayoutConstraint.activate([
-      pasteIcon.leadingAnchor.constraint(equalTo: slot.leadingAnchor),
-      pasteIcon.trailingAnchor.constraint(equalTo: slot.trailingAnchor),
-      pasteIcon.topAnchor.constraint(equalTo: slot.topAnchor),
-      pasteIcon.bottomAnchor.constraint(equalTo: slot.bottomAnchor),
-      pasteControl.leadingAnchor.constraint(equalTo: slot.leadingAnchor),
-      pasteControl.trailingAnchor.constraint(equalTo: slot.trailingAnchor),
-      pasteControl.topAnchor.constraint(equalTo: slot.topAnchor),
-      pasteControl.bottomAnchor.constraint(equalTo: slot.bottomAnchor)
-    ])
-    row.addArrangedSubview(slot)
+    row.addArrangedSubview(pasteControl)
 
     let clear = UIButton(type: .system)
     clear.setImage(UIImage(systemName: "xmark.circle"), for: .normal)
@@ -290,6 +270,6 @@ final class TerminalKeyboardBar: UIView {
     remoteButtons.forEach { $0.isEnabled = ready }
     pasteControl.target = ready ? self : nil
     pasteControl.isUserInteractionEnabled = ready
-    pasteIcon.alpha = ready ? 1 : 0.4
+    pasteControl.alpha = ready ? 1 : 0.4
   }
 }

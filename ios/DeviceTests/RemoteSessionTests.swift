@@ -778,17 +778,18 @@ final class RemoteSessionTests: XCTestCase {
     XCTAssertEqual(row.arrangedSubviews.map { $0.accessibilityIdentifier },
                    ["terminal.keyboard.Esc", "terminal.keyboard.Tab", "terminal.keyboard.⌃C",
                     "terminal.keyboard.←", "terminal.keyboard.↑", "terminal.keyboard.↓",
-                    "terminal.keyboard.→", "terminal.keyboard.paste.slot",
+                    "terminal.keyboard.→", "terminal.keyboard.paste",
                     "terminal.keyboard.clear", "terminal.keyboard.hide"])
-    let icon = try XCTUnwrap(descendants(bar).first {
-      $0.accessibilityIdentifier == "terminal.keyboard.paste.icon"
-    } as? UIImageView)
-    XCTAssertNotNil(icon.image)
     let paste = try XCTUnwrap(descendants(bar).compactMap { $0 as? UIPasteControl }.first)
     XCTAssertEqual(paste.accessibilityIdentifier, "terminal.keyboard.paste")
-    XCTAssertLessThan(paste.alpha, 0.05)
+    // The system only honors a visible paste control; hiding it brings back
+    // the cross-app consent alert.
+    XCTAssertGreaterThan(paste.alpha, 0.3)
+    XCTAssertEqual(paste.configuration.displayMode, .iconOnly)
+    XCTAssertEqual(paste.configuration.baseBackgroundColor, UIColor.clear)
     XCTAssertFalse(paste.isUserInteractionEnabled)
     bar.setReady(true)
+    XCTAssertEqual(paste.alpha, 1)
     XCTAssertTrue(paste.isUserInteractionEnabled)
     XCTAssertTrue(paste.target === bar)
     var keys: [String] = []
