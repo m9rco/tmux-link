@@ -988,6 +988,14 @@ final class RemoteSessionTests: XCTestCase {
   }
 
   @MainActor
+  func testQuickInputFrames() {
+    XCTAssertEqual(Screen.quickInputFrames(" Proceed \r"), ["Proceed", "\r"])
+    XCTAssertEqual(Screen.quickInputFrames("  Run the tests  "), ["Run the tests", "\r"])
+    XCTAssertEqual(Screen.quickInputFrames("   "), [])
+    XCTAssertFalse(Screen.quickInputFrames("Proceed").first?.contains("\r") == true)
+  }
+
+  @MainActor
   func testDrawerQuickInputs() throws {
     let viewport = UIView(frame: CGRect(x: 0, y: 0, width: 360, height: 640))
     let drawer = ShortcutDrawer(in: viewport, accent: .systemMint) { _ in XCTFail("Unexpected terminal key") }
@@ -1010,6 +1018,7 @@ final class RemoteSessionTests: XCTestCase {
     XCTAssertFalse(titles.contains("No"))
     XCTAssertFalse(titles.contains("Ack"))
     XCTAssertFalse(titles.contains("/help"))
+    XCTAssertTrue(titles.allSatisfy { $0 == $0.trimmingCharacters(in: .whitespacesAndNewlines) })
     let compact = try XCTUnwrap(buttons.first { $0.title(for: .normal) == "/compact" })
     compact.sendActions(for: .touchUpInside)
     XCTAssertEqual(sent, ["/compact"])

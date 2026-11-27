@@ -371,12 +371,30 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
     }
   }
 
+  // tmux treats "text + Return" arriving in a single chunk as a paste: the
+  // Return is swallowed (and can surface as a stray space), so the agent never
+  // sees a submit. Strip any padding and return the two input events separately.
+  static func quickInputFrames(_ phrase: String) -> [String] {
+    let text = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !text.isEmpty else { return [] }
+    return [text, TerminalKey.enter.rawValue]
+  }
+
   // Unlike an agent reply, a quick phrase does not need a detected foreground
-  // agent: it is typed into whatever is at the prompt and submitted at once.
-  // The Return byte travels with the phrase, so one tap sends the whole line.
+  // agent: it is typed into whatever is at the prompt and then submitted.
   private func sendQuickInput(_ phrase: String) {
-    guard ready, !verifyingConnection, !backgrounded, !phrase.isEmpty else { return }
-    sendTerminalKey(phrase + TerminalKey.enter.rawValue)
+    guard ready, !verifyingConnection, !backgrounded else { return }
+    let frames = Self.quickInputFrames(phrase)
+    guard let text = frames.first else { return }
+    sendTerminalKey(text)
+    if frames.count > 1 {
+      // Give tmux longer than assume-paste-time (1 ms by default, often raised)
+      // to flush the phrase before Return arrives as its own keystroke.
+      Task { @MainActor [weak self] in
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        self?.sendTerminalKey(TerminalKey.enter.rawValue)
+      }
+    }
     UISelectionFeedbackGenerator().selectionChanged()
   }
 
