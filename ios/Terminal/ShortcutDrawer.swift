@@ -11,6 +11,14 @@ final class ShortcutDrawer: UIView, UIGestureRecognizerDelegate {
   private lazy var pan = UIPanGestureRecognizer(target: self, action: #selector(drag(_:)))
   var onVisibilityChange: ((Bool) -> Void)?
   var onAgentReply: ((String) -> Void)?
+  var onQuickInput: ((String) -> Void)?
+
+  // Short, self-contained phrases that work in any program, without waiting
+  // for the agent detector. The host sends them verbatim plus Return.
+  private static let quickInputs = [
+    "Proceed", "Continue", "Ack", "Yes", "No", "LGTM", "Run tests",
+    "/compact", "/models", "/help"
+  ]
 
   init(in viewport: UIView, accent: UIColor, leave: (() -> Void)? = nil,
        review: (() -> Void)? = nil, upload: (() -> Void)? = nil, press: @escaping (String) -> Void) {
@@ -96,6 +104,22 @@ final class ShortcutDrawer: UIView, UIGestureRecognizerDelegate {
     let agentHeight = agentButton.heightAnchor.constraint(equalToConstant: 44)
     agentHeight.priority = UILayoutPriority(999)
     agentHeight.isActive = true
+    for phrase in Self.quickInputs {
+      let button = UIButton(type: .system)
+      button.setTitle(phrase, for: .normal)
+      button.titleLabel?.font = .systemFont(ofSize: 12, weight: .medium)
+      button.titleLabel?.adjustsFontSizeToFitWidth = true
+      button.titleLabel?.minimumScaleFactor = 0.7
+      button.setTitleColor(accent, for: .normal)
+      button.accessibilityIdentifier = "terminal.quick." + phrase.lowercased().filter { $0.isLetter || $0.isNumber }
+      button.accessibilityLabel = "快捷输入 " + phrase
+      button.addAction(UIAction { [weak self] _ in
+        self?.onQuickInput?(phrase)
+        self?.settle(open: false)
+      }, for: .touchUpInside)
+      keys.addArrangedSubview(button)
+      button.heightAnchor.constraint(equalToConstant: 44).isActive = true
+    }
     // The keyboard row already carries Esc, Tab, Ctrl-C and the arrows. Keep
     // only what it cannot offer, drawn without a fill like the rest of the UI.
     for key: TerminalKey in [.pageUp, .pageDown, .prefix, .enter] {

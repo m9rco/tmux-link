@@ -235,6 +235,7 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
                                upload: { [weak self] in self?.chooseUpload() }) { [weak self] key in self?.press(key) }
     web.typingKeyboard.onAgentReply = { [weak self] text in self?.insertAgentReply(text) }
     shortcuts.onAgentReply = web.typingKeyboard.onAgentReply
+    shortcuts.onQuickInput = { [weak self] phrase in self?.sendQuickInput(phrase) }
     shortcuts.onVisibilityChange = { [weak self] open in
       self?.drawerOpen = open
       self?.updateAgentMonitoring()
@@ -368,6 +369,14 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
       }
       sendTerminalKey(text)
     }
+  }
+
+  // Unlike an agent reply, a quick phrase does not need a detected foreground
+  // agent: it is typed into whatever is at the prompt and submitted at once.
+  private func sendQuickInput(_ phrase: String) {
+    guard ready, !verifyingConnection, !backgrounded, !phrase.isEmpty else { return }
+    sendTerminalKey(phrase + "\r")
+    UISelectionFeedbackGenerator().selectionChanged()
   }
 
   private func setKeyboardVisible(_ visible: Bool) {

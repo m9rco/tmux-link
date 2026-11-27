@@ -988,6 +988,31 @@ final class RemoteSessionTests: XCTestCase {
   }
 
   @MainActor
+  func testDrawerQuickInputs() throws {
+    let viewport = UIView(frame: CGRect(x: 0, y: 0, width: 360, height: 640))
+    let drawer = ShortcutDrawer(in: viewport, accent: .systemMint) { _ in XCTFail("Unexpected terminal key") }
+    var sent: [String] = []
+    drawer.onQuickInput = { sent.append($0) }
+    drawer.setReady(true)
+    viewport.layoutIfNeeded()
+    let buttons = descendants(drawer).filter {
+      $0.accessibilityIdentifier?.hasPrefix("terminal.quick.") == true
+    }.compactMap { $0 as? UIButton }
+    XCTAssertEqual(buttons.count, 10)
+    XCTAssertTrue(buttons.allSatisfy { $0.configuration == nil })
+    XCTAssertTrue(buttons.allSatisfy { $0.isEnabled })
+    let titles = Set(buttons.compactMap { $0.title(for: .normal) })
+    XCTAssertEqual(titles.count, 10)
+    XCTAssertTrue(titles.contains("Proceed"))
+    XCTAssertTrue(titles.contains("/compact"))
+    let compact = try XCTUnwrap(buttons.first { $0.title(for: .normal) == "/compact" })
+    compact.sendActions(for: .touchUpInside)
+    XCTAssertEqual(sent, ["/compact"])
+    drawer.setReady(false)
+    XCTAssertTrue(buttons.allSatisfy { !$0.isEnabled })
+  }
+
+  @MainActor
   func testShortcutDrawerInShortViewport() throws {
     let viewport = UIView(frame: CGRect(x: 0, y: 0, width: 640, height: 180))
     var sent: [String] = []
