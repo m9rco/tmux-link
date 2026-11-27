@@ -16,7 +16,8 @@ final class ShortcutDrawer: UIView, UIGestureRecognizerDelegate {
   // Short, self-contained phrases that work in any program, without waiting
   // for the agent detector. The host sends them verbatim plus Return.
   private static let quickInputs = [
-    "Proceed", "Continue", "Ack", "Yes", "No", "LGTM", "Run tests",
+    "Proceed", "Run the tests", "Fix the failures", "Show the diff",
+    "Explain the plan", "Summarize progress", "Commit the changes",
     "/compact", "/models", "/help"
   ]
 
@@ -107,9 +108,12 @@ final class ShortcutDrawer: UIView, UIGestureRecognizerDelegate {
     for phrase in Self.quickInputs {
       let button = UIButton(type: .system)
       button.setTitle(phrase, for: .normal)
-      button.titleLabel?.font = .systemFont(ofSize: 12, weight: .medium)
+      button.titleLabel?.font = .systemFont(ofSize: 11, weight: .medium)
+      button.titleLabel?.numberOfLines = 2
+      button.titleLabel?.textAlignment = .center
+      button.titleLabel?.lineBreakMode = .byWordWrapping
       button.titleLabel?.adjustsFontSizeToFitWidth = true
-      button.titleLabel?.minimumScaleFactor = 0.7
+      button.titleLabel?.minimumScaleFactor = 0.75
       button.setTitleColor(accent, for: .normal)
       button.accessibilityIdentifier = "terminal.quick." + phrase.lowercased().filter { $0.isLetter || $0.isNumber }
       button.accessibilityLabel = "快捷输入 " + phrase
@@ -146,7 +150,7 @@ final class ShortcutDrawer: UIView, UIGestureRecognizerDelegate {
       reveal.heightAnchor.constraint(equalToConstant: 44),
       panel.rightAnchor.constraint(equalTo: rightAnchor),
       panel.centerYAnchor.constraint(equalTo: centerYAnchor),
-      panel.widthAnchor.constraint(equalToConstant: 72),
+      panel.widthAnchor.constraint(equalToConstant: 96),
       panel.heightAnchor.constraint(lessThanOrEqualTo: heightAnchor), fitContent,
       keys.widthAnchor.constraint(equalTo: panel.frameLayoutGuide.widthAnchor, constant: -8),
       keys.leftAnchor.constraint(equalTo: panel.contentLayoutGuide.leftAnchor, constant: 4),

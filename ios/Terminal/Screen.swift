@@ -373,9 +373,10 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
 
   // Unlike an agent reply, a quick phrase does not need a detected foreground
   // agent: it is typed into whatever is at the prompt and submitted at once.
+  // The Return byte travels with the phrase, so one tap sends the whole line.
   private func sendQuickInput(_ phrase: String) {
     guard ready, !verifyingConnection, !backgrounded, !phrase.isEmpty else { return }
-    sendTerminalKey(phrase + "\r")
+    sendTerminalKey(phrase + TerminalKey.enter.rawValue)
     UISelectionFeedbackGenerator().selectionChanged()
   }
 
