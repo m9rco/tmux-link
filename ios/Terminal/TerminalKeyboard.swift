@@ -178,6 +178,20 @@ final class TerminalKeyboardBar: UIView {
   var onPaste: (([NSItemProvider]) -> Void)?
   private var remoteButtons: [UIButton] = []
 
+  // UIPasteControl always draws a filled capsule of its own. Keeping one
+  // transparent over a plain SF Symbol gives a background-free icon while the
+  // system still performs the paste, so iOS never asks for paste permission.
+  private let pasteControl: UIPasteControl = {
+    let config = UIPasteControl.Configuration()
+    config.displayMode = .iconOnly
+    let control = UIPasteControl(configuration: config)
+    control.accessibilityIdentifier = "terminal.keyboard.paste"
+    control.accessibilityLabel = "粘贴剪贴板"
+    control.alpha = 0.02
+    return control
+  }()
+  private let pasteIcon = UIImageView(image: UIImage(systemName: "doc.on.clipboard"))
+
   init() {
     super.init(frame: .zero)
     let height = heightAnchor.constraint(equalToConstant: 44)
@@ -189,23 +203,17 @@ final class TerminalKeyboardBar: UIView {
     accessibilityIdentifier = "terminal.keyboard"
     pasteConfiguration = UIPasteConfiguration(forAccepting: NSString.self)
 
-    // Clipboard and the line-clearing key sit at the ends. The block of
-    // keystrokes keeps equal widths so the arrows stay under the thumb.
-    let clear = UIButton(type: .system)
-    clear.setTitle("清空", for: .normal)
-    clear.titleLabel?.font = .systemFont(ofSize: 14, weight: .medium)
-    clear.tintColor = .systemMint
-    clear.accessibilityIdentifier = "terminal.keyboard.clear"
-    clear.accessibilityLabel = "清空当前输入行"
-    clear.addAction(UIAction { [weak self] _ in
-      // Ctrl-U discards what the shell is editing and leaves the output above.
-      self?.press?("\u{15}")
-    }, for: .touchUpInside)
-
-    let keys = UIStackView()
-    keys.distribution = .fillEqually
-    keys.spacing = 2
-    keys.setContentHuggingPriority(.defaultLow, for: .horizontal)
+    let row = UIStackView()
+    row.distribution = .fillEqually
+    row.spacing = 2
+    row.translatesAutoresizingMaskIntoConstraints = false
+    addSubview(row)
+    NSLayoutConstraint.activate([
+      row.leadingAnchor.constraint(equalTo: safeAreaLayoutGuide.leadingAnchor),
+      row.trailingAnchor.constraint(equalTo: safeAreaLayoutGuide.trailingAnchor),
+      row.topAnchor.constraint(equalTo: topAnchor),
+      row.bottomAnchor.constraint(equalTo: bottomAnchor)
+    ])
 
     for key: TerminalKey in [.escape, .tab, .interrupt, .left, .up, .down, .right] {
       let button = UIButton(type: .system)
@@ -223,9 +231,42 @@ final class TerminalKeyboardBar: UIView {
       default: break
       }
       button.addAction(UIAction { [weak self] _ in self?.press?(key.rawValue) }, for: .touchUpInside)
-      keys.addArrangedSubview(button)
+      row.addArrangedSubview(button)
       remoteButtons.append(button)
     }
+
+    // Paste and clear sit immediately to the right of the arrow cluster.
+    let slot = UIView()
+    slot.backgroundColor = .clear
+    slot.accessibilityIdentifier = "terminal.keyboard.paste.slot"
+    pasteIcon.contentMode = .center
+    pasteIcon.tintColor = .systemMint
+    pasteIcon.accessibilityIdentifier = "terminal.keyboard.paste.icon"
+    pasteIcon.translatesAutoresizingMaskIntoConstraints = false
+    slot.addSubview(pasteIcon)
+    pasteControl.translatesAutoresizingMaskIntoConstraints = false
+    slot.addSubview(pasteControl)
+    NSLayoutConstraint.activate([
+      pasteIcon.leadingAnchor.constraint(equalTo: slot.leadingAnchor),
+      pasteIcon.trailingAnchor.constraint(equalTo: slot.trailingAnchor),
+      pasteIcon.topAnchor.constraint(equalTo: slot.topAnchor),
+      pasteIcon.bottomAnchor.constraint(equalTo: slot.bottomAnchor),
+      pasteControl.leadingAnchor.constraint(equalTo: slot.leadingAnchor),
+      pasteControl.trailingAnchor.constraint(equalTo: slot.trailingAnchor),
+      pasteControl.topAnchor.constraint(equalTo: slot.topAnchor),
+      pasteControl.bottomAnchor.constraint(equalTo: slot.bottomAnchor)
+    ])
+    row.addArrangedSubview(slot)
+
+    let clear = UIButton(type: .system)
+    clear.setImage(UIImage(systemName: "xmark.circle"), for: .normal)
+    clear.tintColor = .systemMint
+    clear.accessibilityIdentifier = "terminal.keyboard.clear"
+    clear.accessibilityLabel = "清空当前输入行"
+    // Ctrl-U discards what the shell is editing and leaves the output above.
+    clear.addAction(UIAction { [weak self] _ in self?.press?("\u{15}") }, for: .touchUpInside)
+    row.addArrangedSubview(clear)
+    remoteButtons.append(clear)
 
     let hide = UIButton(type: .system)
     hide.tintColor = .secondaryLabel
@@ -233,35 +274,12 @@ final class TerminalKeyboardBar: UIView {
     hide.accessibilityIdentifier = "terminal.keyboard.hide"
     hide.accessibilityLabel = "收起键盘"
     hide.addAction(UIAction { [weak self] _ in self?.hideKeyboard?() }, for: .touchUpInside)
+    row.addArrangedSubview(hide)
 
-    let row = UIStackView(arrangedSubviews: [pasteControl, clear, keys, hide])
-    row.spacing = 2
-    row.translatesAutoresizingMaskIntoConstraints = false
-    addSubview(row)
-    NSLayoutConstraint.activate([
-      row.leadingAnchor.constraint(equalTo: safeAreaLayoutGuide.leadingAnchor),
-      row.trailingAnchor.constraint(equalTo: safeAreaLayoutGuide.trailingAnchor),
-      row.topAnchor.constraint(equalTo: topAnchor),
-      row.bottomAnchor.constraint(equalTo: bottomAnchor),
-      pasteControl.widthAnchor.constraint(equalToConstant: 44),
-      clear.widthAnchor.constraint(equalToConstant: 46),
-      hide.widthAnchor.constraint(equalToConstant: 40)
-    ])
-    remoteButtons.append(clear)
     setReady(false)
   }
 
   required init?(coder: NSCoder) { fatalError() }
-
-  private let pasteControl: UIPasteControl = {
-    let config = UIPasteControl.Configuration()
-    config.displayMode = .iconOnly
-    config.baseForegroundColor = .systemMint
-    let control = UIPasteControl(configuration: config)
-    control.accessibilityIdentifier = "terminal.keyboard.paste"
-    control.accessibilityLabel = "粘贴剪贴板"
-    return control
-  }()
 
   override func paste(itemProviders: [NSItemProvider]) {
     guard !itemProviders.isEmpty else { return }
@@ -272,5 +290,6 @@ final class TerminalKeyboardBar: UIView {
     remoteButtons.forEach { $0.isEnabled = ready }
     pasteControl.target = ready ? self : nil
     pasteControl.isUserInteractionEnabled = ready
+    pasteIcon.alpha = ready ? 1 : 0.4
   }
 }

@@ -764,13 +764,29 @@ final class RemoteSessionTests: XCTestCase {
     let bar = TerminalKeyboardBar()
     let buttons = descendants(bar).compactMap { $0 as? UIButton }
     let shortcuts = buttons.filter { $0.accessibilityIdentifier != "terminal.keyboard.hide" }
-    let expected = ["Esc": "\u{1b}", "Tab": "\t", "⌃C": "\u{03}", "清空": "\u{15}",
-                    "↑": "\u{1b}[A", "↓": "\u{1b}[B", "←": "\u{1b}[D", "→": "\u{1b}[C"]
+    let expected = ["terminal.keyboard.Esc": "\u{1b}", "terminal.keyboard.Tab": "\t",
+                    "terminal.keyboard.⌃C": "\u{03}", "terminal.keyboard.clear": "\u{15}",
+                    "terminal.keyboard.↑": "\u{1b}[A", "terminal.keyboard.↓": "\u{1b}[B",
+                    "terminal.keyboard.←": "\u{1b}[D", "terminal.keyboard.→": "\u{1b}[C"]
     XCTAssertEqual(shortcuts.count, expected.count)
-    XCTAssertEqual(Set(shortcuts.compactMap { $0.title(for: .normal) }), Set(expected.keys))
+    XCTAssertEqual(Set(shortcuts.compactMap { $0.accessibilityIdentifier }), Set(expected.keys))
     XCTAssertTrue(shortcuts.allSatisfy { !$0.isEnabled })
+    let clear = try XCTUnwrap(shortcuts.first { $0.accessibilityIdentifier == "terminal.keyboard.clear" })
+    XCTAssertNil(clear.title(for: .normal))
+    XCTAssertNotNil(clear.image(for: .normal))
+    let row = try XCTUnwrap(bar.subviews.compactMap { $0 as? UIStackView }.first)
+    XCTAssertEqual(row.arrangedSubviews.map { $0.accessibilityIdentifier },
+                   ["terminal.keyboard.Esc", "terminal.keyboard.Tab", "terminal.keyboard.⌃C",
+                    "terminal.keyboard.←", "terminal.keyboard.↑", "terminal.keyboard.↓",
+                    "terminal.keyboard.→", "terminal.keyboard.paste.slot",
+                    "terminal.keyboard.clear", "terminal.keyboard.hide"])
+    let icon = try XCTUnwrap(descendants(bar).first {
+      $0.accessibilityIdentifier == "terminal.keyboard.paste.icon"
+    } as? UIImageView)
+    XCTAssertNotNil(icon.image)
     let paste = try XCTUnwrap(descendants(bar).compactMap { $0 as? UIPasteControl }.first)
     XCTAssertEqual(paste.accessibilityIdentifier, "terminal.keyboard.paste")
+    XCTAssertLessThan(paste.alpha, 0.05)
     XCTAssertFalse(paste.isUserInteractionEnabled)
     bar.setReady(true)
     XCTAssertTrue(paste.isUserInteractionEnabled)
@@ -778,11 +794,10 @@ final class RemoteSessionTests: XCTestCase {
     var keys: [String] = []
     bar.press = { keys.append($0) }
     for button in shortcuts {
-      let title = try XCTUnwrap(button.title(for: .normal))
+      let id = try XCTUnwrap(button.accessibilityIdentifier)
       XCTAssertTrue(button.isEnabled)
-      XCTAssertEqual(button.accessibilityIdentifier, "terminal.keyboard." + (title == "清空" ? "clear" : title))
       button.sendActions(for: .touchUpInside)
-      XCTAssertEqual(keys.last, expected[title])
+      XCTAssertEqual(keys.last, expected[id])
     }
     XCTAssertEqual(keys.count, expected.count)
     let script = #"""
