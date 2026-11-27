@@ -781,15 +781,27 @@ final class RemoteSessionTests: XCTestCase {
                     "terminal.keyboard.→", "terminal.keyboard.paste",
                     "terminal.keyboard.clear", "terminal.keyboard.hide"])
     let paste = try XCTUnwrap(descendants(bar).compactMap { $0 as? UIPasteControl }.first)
-    XCTAssertEqual(paste.accessibilityIdentifier, "terminal.keyboard.paste")
+    XCTAssertEqual(paste.accessibilityIdentifier, "terminal.keyboard.paste.control")
     // The system only honors a visible paste control; hiding it brings back
-    // the cross-app consent alert.
+    // the cross-app consent alert. Its capsule is painted in the bar color
+    // and its own glyph is clear, so only the mint symbol is visible.
     XCTAssertGreaterThan(paste.alpha, 0.3)
     XCTAssertEqual(paste.configuration.displayMode, .iconOnly)
-    XCTAssertEqual(paste.configuration.baseBackgroundColor, UIColor.clear)
+    XCTAssertEqual(paste.configuration.baseBackgroundColor, Screen.surface)
+    XCTAssertEqual(paste.configuration.baseForegroundColor, UIColor.clear)
+    let pasteIcon = try XCTUnwrap(descendants(bar).compactMap { $0 as? UIImageView }
+      .first { $0.accessibilityIdentifier == "terminal.keyboard.paste.icon" })
+    XCTAssertNotNil(pasteIcon.image)
+    XCTAssertEqual(pasteIcon.tintColor, UIColor.systemMint)
+    XCTAssertFalse(pasteIcon.isUserInteractionEnabled)
+    let slot = try XCTUnwrap(row.arrangedSubviews[7])
+    XCTAssertEqual(slot.accessibilityIdentifier, "terminal.keyboard.paste")
+    XCTAssertEqual(slot.backgroundColor, UIColor.clear)
     XCTAssertFalse(paste.isUserInteractionEnabled)
+    XCTAssertEqual(pasteIcon.alpha, 0.4)
     bar.setReady(true)
     XCTAssertEqual(paste.alpha, 1)
+    XCTAssertEqual(pasteIcon.alpha, 1)
     XCTAssertTrue(paste.isUserInteractionEnabled)
     XCTAssertTrue(paste.target === bar)
     var keys: [String] = []

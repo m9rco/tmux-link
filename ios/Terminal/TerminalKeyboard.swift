@@ -178,19 +178,23 @@ final class TerminalKeyboardBar: UIView {
   var onPaste: (([NSItemProvider]) -> Void)?
   private var remoteButtons: [UIButton] = []
 
-  // iOS only recognizes a paste from a visible, legible system control; a
-  // hidden UIPasteControl is rejected and falls back to the consent alert.
-  // Keep the real control visible and clear just its capsule background.
+  // iOS performs a paste without the cross-app consent alert only when the tap
+  // lands on a genuine, visible UIPasteControl. Hiding that control brings the
+  // alert back, and the control ignores .clear for its capsule, so paint the
+  // capsule in the exact bar color (it vanishes against the bar), drop its own
+  // glyph, and put a plain mint clipboard symbol on top. Nothing is hidden or
+  // dimmed: the control stays alpha 1 and tappable.
   private let pasteControl: UIPasteControl = {
     let config = UIPasteControl.Configuration()
     config.displayMode = .iconOnly
-    config.baseForegroundColor = .systemMint
-    config.baseBackgroundColor = .clear
+    config.baseForegroundColor = .clear
+    config.baseBackgroundColor = Screen.surface
     let control = UIPasteControl(configuration: config)
-    control.accessibilityIdentifier = "terminal.keyboard.paste"
+    control.accessibilityIdentifier = "terminal.keyboard.paste.control"
     control.accessibilityLabel = "粘贴剪贴板"
     return control
   }()
+  private let pasteIcon = UIImageView(image: UIImage(systemName: "doc.on.clipboard"))
 
   init() {
     super.init(frame: .zero)
@@ -236,7 +240,28 @@ final class TerminalKeyboardBar: UIView {
     }
 
     // Paste and clear sit immediately to the right of the arrow cluster.
-    row.addArrangedSubview(pasteControl)
+    let slot = UIView()
+    slot.backgroundColor = .clear
+    slot.accessibilityIdentifier = "terminal.keyboard.paste"
+    pasteIcon.contentMode = .center
+    pasteIcon.tintColor = .systemMint
+    pasteIcon.isUserInteractionEnabled = false
+    pasteIcon.accessibilityIdentifier = "terminal.keyboard.paste.icon"
+    pasteIcon.translatesAutoresizingMaskIntoConstraints = false
+    pasteControl.translatesAutoresizingMaskIntoConstraints = false
+    slot.addSubview(pasteControl)
+    slot.addSubview(pasteIcon)
+    NSLayoutConstraint.activate([
+      pasteControl.leadingAnchor.constraint(equalTo: slot.leadingAnchor),
+      pasteControl.trailingAnchor.constraint(equalTo: slot.trailingAnchor),
+      pasteControl.topAnchor.constraint(equalTo: slot.topAnchor),
+      pasteControl.bottomAnchor.constraint(equalTo: slot.bottomAnchor),
+      pasteIcon.leadingAnchor.constraint(equalTo: slot.leadingAnchor),
+      pasteIcon.trailingAnchor.constraint(equalTo: slot.trailingAnchor),
+      pasteIcon.topAnchor.constraint(equalTo: slot.topAnchor),
+      pasteIcon.bottomAnchor.constraint(equalTo: slot.bottomAnchor)
+    ])
+    row.addArrangedSubview(slot)
 
     let clear = UIButton(type: .system)
     clear.setImage(UIImage(systemName: "xmark.circle"), for: .normal)
@@ -261,6 +286,24 @@ final class TerminalKeyboardBar: UIView {
 
   required init?(coder: NSCoder) { fatalError() }
 
+  override func layoutSubviews() {
+    super.layoutSubviews()
+    flattenPasteChrome(pasteControl)
+  }
+
+  // Some iOS versions draw the capsule as a blur view instead of a flat fill.
+  // Neutralize only that effect; the control itself stays visible and tappable.
+  private func flattenPasteChrome(_ view: UIView) {
+    for sub in view.subviews {
+      sub.layer.shadowOpacity = 0
+      if let effect = sub as? UIVisualEffectView {
+        effect.effect = nil
+        effect.backgroundColor = Screen.surface
+      }
+      flattenPasteChrome(sub)
+    }
+  }
+
   override func paste(itemProviders: [NSItemProvider]) {
     guard !itemProviders.isEmpty else { return }
     onPaste?(itemProviders)
@@ -270,6 +313,7 @@ final class TerminalKeyboardBar: UIView {
     remoteButtons.forEach { $0.isEnabled = ready }
     pasteControl.target = ready ? self : nil
     pasteControl.isUserInteractionEnabled = ready
-    pasteControl.alpha = ready ? 1 : 0.4
+    pasteControl.alpha = 1
+    pasteIcon.alpha = ready ? 1 : 0.4
   }
 }
