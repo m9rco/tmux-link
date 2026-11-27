@@ -257,7 +257,6 @@ final class TerminalKeyboardBar: UIView {
     let config = UIPasteControl.Configuration()
     config.displayMode = .iconOnly
     config.baseForegroundColor = .systemMint
-    config.baseBackgroundColor = UIColor.systemMint.withAlphaComponent(0.15)
     let control = UIPasteControl(configuration: config)
     control.accessibilityIdentifier = "terminal.keyboard.paste"
     control.accessibilityLabel = "粘贴剪贴板"
