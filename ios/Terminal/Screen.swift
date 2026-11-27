@@ -137,7 +137,6 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
   private var clipboardInput: Task<Bool, Never>?
   private var clipboardEpoch = 0
   private var clipboardSequence = 0
-  private var readingClipboard: Progress?
   private weak var clipboardConfirmation: UIAlertController?
   private var pendingMultiline: (text: String, epoch: Int)?
   private var scrollOrigin = CGPoint.zero
@@ -174,17 +173,11 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
     config.websiteDataStore = .nonPersistent()
     config.userContentController.add(self, name: "terminal")
     web = TerminalWebView(frame: .zero, configuration: config)
-    web.englishKeyboard.onText = { [weak self] key in self?.sendTerminalKey(key) }
-    web.shortcutBar.onPaste = { [weak self] providers in self?.pasteFromKeyboard(providers) }
+    web.typingKeyboard.isUserInteractionEnabled = false
+    web.typingKeyboard.onText = { [weak self] text in self?.sendTerminalKey(text) }
+    web.shortcutBar.onPaste = { [weak self] providers in self?.pasteFromProviders(providers) }
     web.shortcutBar.press = { [weak self] key in self?.press(key) }
     web.shortcutBar.hideKeyboard = { [weak self] in self?.setKeyboardVisible(false) }
-    web.shortcutBar.changeMode = { [weak self] in
-      guard let self, !web.shortcutBar.isHidden else { return }
-      UIView.performWithoutAnimation {
-        self.web.shortcutBar.setEnglishMode(self.web.englishKeyboard.isHidden)
-        self.view.layoutIfNeeded()
-      }
-    }
     web.navigationDelegate = self
     web.isOpaque = false
     web.underPageBackgroundColor = Self.surface
@@ -225,7 +218,9 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
     transportBadge.setContentHuggingPriority(.required, for: .horizontal)
     latency.setContentHuggingPriority(.required, for: .horizontal)
     latency.setContentCompressionResistancePriority(.required, for: .horizontal)
-    let stack = UIStackView(arrangedSubviews: [bar, viewport!, web.shortcutBar])
+    web.shortcutBar.isHidden = true
+    web.typingKeyboard.isHidden = true
+    let stack = UIStackView(arrangedSubviews: [bar, viewport!, web.shortcutBar, web.typingKeyboard])
     stack.axis = .vertical
     view.addSubview(stack)
     stack.translatesAutoresizingMaskIntoConstraints = false
@@ -238,8 +233,8 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
     shortcuts = ShortcutDrawer(in: viewport, accent: accent, leave: leave,
                                review: { [weak self] in self?.reviewDecisions() },
                                upload: { [weak self] in self?.chooseUpload() }) { [weak self] key in self?.press(key) }
-    web.shortcutBar.onAgentReply = { [weak self] text in self?.insertAgentReply(text) }
-    shortcuts.onAgentReply = web.shortcutBar.onAgentReply
+    web.typingKeyboard.onAgentReply = { [weak self] text in self?.insertAgentReply(text) }
+    shortcuts.onAgentReply = web.typingKeyboard.onAgentReply
     shortcuts.onVisibilityChange = { [weak self] open in
       self?.drawerOpen = open
       self?.updateAgentMonitoring()
@@ -337,13 +332,13 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
 
   private func showAgentIdentity(_ identity: String?) {
     agentIdentity = identity
-    web?.shortcutBar.setAgentContext(identity)
+    web?.typingKeyboard.setAgentContext(identity)
     shortcuts?.setAgentContext(identity)
   }
 
   private func updateAgentMonitoring() {
     guard active, ready, !verifyingConnection, !backgrounded, let pid = attachedClientPID,
-          drawerOpen || !web.shortcutBar.isHidden else {
+          drawerOpen || !web.typingKeyboard.isHidden else {
       contextPoll?.cancel()
       contextPoll = nil
       showAgentIdentity(nil)
@@ -376,10 +371,10 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
   }
 
   private func setKeyboardVisible(_ visible: Bool) {
-    guard web.shortcutBar.isHidden == visible else { return }
+    guard web.typingKeyboard.isHidden == visible else { return }
     UIView.performWithoutAnimation {
-      if !visible { web.shortcutBar.setEnglishMode(false) }
       web.shortcutBar.isHidden = !visible
+      web.typingKeyboard.isHidden = !visible
       view.layoutIfNeeded()
     }
     updateAgentMonitoring()
@@ -453,17 +448,21 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
     menuSnapshot = nil
   }
 
-  func pasteFromKeyboard(_ providers: [NSItemProvider]) {
-    guard let provider = providers.first(where: { $0.canLoadObject(ofClass: NSString.self) }) else { return }
+  // UIPasteControl hands over item providers, so a paste from the keyboard does
+  // not trigger the system clipboard prompt that a direct read would.
+  private func pasteFromProviders(_ providers: [NSItemProvider]) {
+    guard let provider = providers.first(where: { $0.canLoadObject(ofClass: NSString.self) }) else {
+      clipboardNotice("剪贴板没有可粘贴的文字")
+      return
+    }
     queueClipboardAction { [weak self] epoch in
       guard let self else { return false }
       let text: String? = await withCheckedContinuation { continuation in
-        self.readingClipboard = provider.loadObject(ofClass: NSString.self) { item, _ in
+        provider.loadObject(ofClass: NSString.self) { item, _ in
           continuation.resume(returning: item as? String)
         }
       }
       guard validClipboard(epoch) else { return false }
-      readingClipboard = nil
       guard let text else {
         clipboardNotice("无法读取剪贴板文字")
         return false
@@ -506,8 +505,6 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
     if let clipboardConfirmation, presentedViewController === clipboardConfirmation {
       clipboardConfirmation.dismiss(animated: false)
     }
-    readingClipboard?.cancel()
-    readingClipboard = nil
     clipboardInput?.cancel()
     clipboardInput = nil
   }
@@ -689,6 +686,7 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
   private func setInputEnabled(_ enabled: Bool) {
     shortcuts?.setReady(enabled)
     web?.shortcutBar.setReady(enabled)
+    web?.typingKeyboard.isUserInteractionEnabled = enabled
   }
 
   private func loadTerminalPage() {
@@ -893,7 +891,7 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
       updateAgentMonitoring()
       statusBar.isHidden = navigationStatus != nil
       setInputEnabled(!verifyingConnection)
-      if !web.shortcutBar.isHidden {
+      if !web.typingKeyboard.isHidden {
         web.evaluateJavaScript("trackKeyboardCursor(true)", completionHandler: nil)
       }
       transportBadge.text = hasIdentity ? "mTLS · SSH" : "SSH"
