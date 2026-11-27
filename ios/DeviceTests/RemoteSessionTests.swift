@@ -998,17 +998,18 @@ final class RemoteSessionTests: XCTestCase {
     let buttons = descendants(drawer).filter {
       $0.accessibilityIdentifier?.hasPrefix("terminal.quick.") == true
     }.compactMap { $0 as? UIButton }
-    XCTAssertEqual(buttons.count, 10)
+    XCTAssertEqual(buttons.count, 9)
     XCTAssertTrue(buttons.allSatisfy { $0.configuration == nil })
     XCTAssertTrue(buttons.allSatisfy { $0.isEnabled })
     let titles = Set(buttons.compactMap { $0.title(for: .normal) })
-    XCTAssertEqual(titles.count, 10)
+    XCTAssertEqual(titles.count, 9)
     XCTAssertTrue(titles.contains("Proceed"))
     XCTAssertTrue(titles.contains("Run the tests"))
     XCTAssertTrue(titles.contains("/compact"))
     XCTAssertFalse(titles.contains("Yes"))
     XCTAssertFalse(titles.contains("No"))
     XCTAssertFalse(titles.contains("Ack"))
+    XCTAssertFalse(titles.contains("/help"))
     let compact = try XCTUnwrap(buttons.first { $0.title(for: .normal) == "/compact" })
     compact.sendActions(for: .touchUpInside)
     XCTAssertEqual(sent, ["/compact"])
@@ -1387,10 +1388,16 @@ final class RemoteSessionTests: XCTestCase {
         let keys = descendants(panel).compactMap { $0 as? UIButton }.sorted { a, b in
           a.convert(a.bounds, to: panel).minY < b.convert(b.bounds, to: panel).minY
         }
-        XCTAssertEqual(keys.compactMap { $0.configuration?.title },
-                       ["PgUp", "PgDn", "⌃B", "↵"])
-        XCTAssertTrue(keys.filter { $0.configuration != nil }
-          .allSatisfy { ($0.configuration?.background.backgroundColor?.cgColor.alpha ?? 0) == 0 })
+        let drawerKeys = keys.filter { $0.accessibilityIdentifier?.hasPrefix("terminal.key.") == true }
+        XCTAssertEqual(drawerKeys.compactMap { $0.accessibilityIdentifier },
+                       ["terminal.key.PgUp", "terminal.key.PgDn", "terminal.key.↵"])
+        let paging = drawerKeys.prefix(2)
+        XCTAssertTrue(paging.allSatisfy { $0.configuration?.title == nil })
+        XCTAssertTrue(paging.allSatisfy { $0.configuration?.image != nil })
+        XCTAssertEqual(drawerKeys.last?.configuration?.title, "↵")
+        XCTAssertTrue(drawerKeys.allSatisfy {
+          ($0.configuration?.background.backgroundColor?.cgColor.alpha ?? 0) == 0
+        })
         for key in keys {
           XCTAssertGreaterThanOrEqual(key.bounds.height, 44)
           XCTAssertEqual(key.convert(key.bounds, to: panel).midX, panel.bounds.midX, accuracy: 1)

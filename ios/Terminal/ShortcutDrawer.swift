@@ -18,7 +18,7 @@ final class ShortcutDrawer: UIView, UIGestureRecognizerDelegate {
   private static let quickInputs = [
     "Proceed", "Run the tests", "Fix the failures", "Show the diff",
     "Explain the plan", "Summarize progress", "Commit the changes",
-    "/compact", "/models", "/help"
+    "/compact", "/models"
   ]
 
   init(in viewport: UIView, accent: UIColor, leave: (() -> Void)? = nil,
@@ -126,14 +126,24 @@ final class ShortcutDrawer: UIView, UIGestureRecognizerDelegate {
     }
     // The keyboard row already carries Esc, Tab, Ctrl-C and the arrows. Keep
     // only what it cannot offer, drawn without a fill like the rest of the UI.
-    for key: TerminalKey in [.pageUp, .pageDown, .prefix, .enter] {
-      let label = key.title
+    // Paging uses double chevrons so the narrow panel stays legible.
+    let drawerKeys: [(TerminalKey, String?)] = [
+      (.pageUp, "chevron.up.2"), (.pageDown, "chevron.down.2"), (.enter, nil)
+    ]
+    for (key, symbol) in drawerKeys {
       var style = UIButton.Configuration.plain()
-      style.title = label
       style.baseForegroundColor = accent
       style.contentInsets = .init(top: 3, leading: 8, bottom: 3, trailing: 8)
+      if let symbol {
+        style.image = UIImage(systemName: symbol)
+      } else {
+        style.title = key.title
+      }
       let button = UIButton(configuration: style)
-      button.accessibilityIdentifier = "terminal.key." + label
+      button.accessibilityIdentifier = "terminal.key." + key.title
+      if symbol != nil {
+        button.accessibilityLabel = key == .pageUp ? "向上翻页" : "向下翻页"
+      }
       button.addAction(UIAction { _ in press(key.rawValue) }, for: .touchUpInside)
       keys.addArrangedSubview(button)
       button.heightAnchor.constraint(equalToConstant: 44).isActive = true
