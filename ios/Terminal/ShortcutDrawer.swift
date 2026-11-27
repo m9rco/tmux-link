@@ -96,11 +96,13 @@ final class ShortcutDrawer: UIView, UIGestureRecognizerDelegate {
     let agentHeight = agentButton.heightAnchor.constraint(equalToConstant: 44)
     agentHeight.priority = UILayoutPriority(999)
     agentHeight.isActive = true
-    for key in TerminalKey.allCases {
+    // The keyboard row already carries Esc, Tab, Ctrl-C and the arrows. Keep
+    // only what it cannot offer, drawn without a fill like the rest of the UI.
+    for key: TerminalKey in [.pageUp, .pageDown, .prefix, .enter] {
       let label = key.title
-      var style = UIButton.Configuration.tinted()
+      var style = UIButton.Configuration.plain()
       style.title = label
-      style.baseForegroundColor = label == "Esc" ? .systemOrange : accent
+      style.baseForegroundColor = accent
       style.contentInsets = .init(top: 3, leading: 8, bottom: 3, trailing: 8)
       let button = UIButton(configuration: style)
       button.accessibilityIdentifier = "terminal.key." + label

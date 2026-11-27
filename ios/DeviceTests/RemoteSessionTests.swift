@@ -1253,8 +1253,9 @@ final class RemoteSessionTests: XCTestCase {
       let screen = try XCTUnwrap(
         sequence(first: web as UIResponder, next: { $0.next }).compactMap { $0 as? Screen }.first)
       defer { screen.stop() }
+      // Esc now lives on the keyboard row; the drawer only keeps keys it lacks.
       let escape = try XCTUnwrap(
-        descendants(screen.view).first { $0.accessibilityIdentifier == "terminal.key.Esc" }
+        descendants(screen.view).first { $0.accessibilityIdentifier == "terminal.keyboard.Esc" }
           as? UIButton)
       let panel = try XCTUnwrap(descendants(screen.view).first {
         $0.accessibilityIdentifier == "terminal.shortcuts"
@@ -1358,7 +1359,9 @@ final class RemoteSessionTests: XCTestCase {
           a.convert(a.bounds, to: panel).minY < b.convert(b.bounds, to: panel).minY
         }
         XCTAssertEqual(keys.compactMap { $0.configuration?.title },
-                       ["Esc", "PgUp", "PgDn", "Tab", "⌃C", "⌃B", "↑", "↓", "←", "→", "↵"])
+                       ["PgUp", "PgDn", "⌃B", "↵"])
+        XCTAssertTrue(keys.filter { $0.configuration != nil }
+          .allSatisfy { ($0.configuration?.background.backgroundColor?.cgColor.alpha ?? 0) == 0 })
         for key in keys {
           XCTAssertGreaterThanOrEqual(key.bounds.height, 44)
           XCTAssertEqual(key.convert(key.bounds, to: panel).midX, panel.bounds.midX, accuracy: 1)
