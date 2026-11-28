@@ -763,7 +763,10 @@ final class RemoteSessionTests: XCTestCase {
     defer { controller.dismiss(animated: false) }
     let bar = TerminalKeyboardBar()
     let buttons = descendants(bar).compactMap { $0 as? UIButton }
-    let shortcuts = buttons.filter { $0.accessibilityIdentifier != "terminal.keyboard.hide" }
+    let shortcuts = buttons.filter {
+      $0.accessibilityIdentifier != "terminal.keyboard.hide" &&
+      $0.accessibilityIdentifier != "terminal.keyboard.paste"
+    }
     let expected = ["terminal.keyboard.Esc": "\u{1b}", "terminal.keyboard.Tab": "\t",
                     "terminal.keyboard.⌃C": "\u{03}", "terminal.keyboard.clear": "\u{15}",
                     "terminal.keyboard.↑": "\u{1b}[A", "terminal.keyboard.↓": "\u{1b}[B",
@@ -780,30 +783,26 @@ final class RemoteSessionTests: XCTestCase {
                     "terminal.keyboard.←", "terminal.keyboard.↑", "terminal.keyboard.↓",
                     "terminal.keyboard.→", "terminal.keyboard.paste",
                     "terminal.keyboard.clear", "terminal.keyboard.hide"])
-    let paste = try XCTUnwrap(descendants(bar).compactMap { $0 as? UIPasteControl }.first)
-    XCTAssertEqual(paste.accessibilityIdentifier, "terminal.keyboard.paste.control")
-    // The system only honors a visible paste control; hiding it brings back
-    // the cross-app consent alert. Its capsule is painted in the bar color
-    // and its own glyph is clear, so only the mint symbol is visible.
-    XCTAssertGreaterThan(paste.alpha, 0.3)
-    XCTAssertEqual(paste.configuration.displayMode, .iconOnly)
-    XCTAssertEqual(paste.configuration.baseBackgroundColor, Screen.surface)
-    XCTAssertEqual(paste.configuration.baseForegroundColor, UIColor.clear)
-    let pasteIcon = try XCTUnwrap(descendants(bar).compactMap { $0 as? UIImageView }
-      .first { $0.accessibilityIdentifier == "terminal.keyboard.paste.icon" })
-    XCTAssertNotNil(pasteIcon.image)
-    XCTAssertEqual(pasteIcon.tintColor, UIColor.systemMint)
-    XCTAssertFalse(pasteIcon.isUserInteractionEnabled)
-    let slot = try XCTUnwrap(row.arrangedSubviews[7])
-    XCTAssertEqual(slot.accessibilityIdentifier, "terminal.keyboard.paste")
-    XCTAssertEqual(slot.backgroundColor, UIColor.clear)
-    XCTAssertFalse(paste.isUserInteractionEnabled)
-    XCTAssertEqual(pasteIcon.alpha, 0.4)
+    // Paste is a plain system button: UIPasteControl always paints a capsule,
+    // and no color or blur override removes it. No system control means no
+    // background at all.
+    XCTAssertTrue(descendants(bar).compactMap { $0 as? UIPasteControl }.isEmpty)
+    let paste = try XCTUnwrap(buttons.first { $0.accessibilityIdentifier == "terminal.keyboard.paste" })
+    XCTAssertNil(paste.title(for: .normal))
+    XCTAssertNotNil(paste.image(for: .normal))
+    XCTAssertEqual(paste.tintColor, UIColor.systemMint)
+    XCTAssertNil(paste.backgroundColor)
+    XCTAssertNil(paste.backgroundImage(for: .normal))
+    XCTAssertTrue(paste === row.arrangedSubviews[7])
+    XCTAssertEqual(paste.menu?.children.count, 1)
+    XCTAssertFalse(paste.isEnabled)
     bar.setReady(true)
-    XCTAssertEqual(paste.alpha, 1)
-    XCTAssertEqual(pasteIcon.alpha, 1)
-    XCTAssertTrue(paste.isUserInteractionEnabled)
-    XCTAssertTrue(paste.target === bar)
+    XCTAssertTrue(paste.isEnabled)
+    UIPasteboard.general.items = [["public.utf8-plain-text": "hello from test"]]
+    var pasted: [NSItemProvider]?
+    bar.onPaste = { pasted = $0 }
+    paste.sendActions(for: .touchUpInside)
+    XCTAssertFalse(pasted?.isEmpty ?? true)
     var keys: [String] = []
     bar.press = { keys.append($0) }
     for button in shortcuts {

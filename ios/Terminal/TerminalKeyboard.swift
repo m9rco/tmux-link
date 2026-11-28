@@ -178,24 +178,6 @@ final class TerminalKeyboardBar: UIView {
   var onPaste: (([NSItemProvider]) -> Void)?
   private var remoteButtons: [UIButton] = []
 
-  // iOS performs a paste without the cross-app consent alert only when the tap
-  // lands on a genuine, visible UIPasteControl. Hiding that control brings the
-  // alert back, and the control ignores .clear for its capsule, so paint the
-  // capsule in the exact bar color (it vanishes against the bar), drop its own
-  // glyph, and put a plain mint clipboard symbol on top. Nothing is hidden or
-  // dimmed: the control stays alpha 1 and tappable.
-  private let pasteControl: UIPasteControl = {
-    let config = UIPasteControl.Configuration()
-    config.displayMode = .iconOnly
-    config.baseForegroundColor = .clear
-    config.baseBackgroundColor = Screen.surface
-    let control = UIPasteControl(configuration: config)
-    control.accessibilityIdentifier = "terminal.keyboard.paste.control"
-    control.accessibilityLabel = "粘贴剪贴板"
-    return control
-  }()
-  private let pasteIcon = UIImageView(image: UIImage(systemName: "doc.on.clipboard"))
-
   init() {
     super.init(frame: .zero)
     let height = heightAnchor.constraint(equalToConstant: 44)
@@ -205,7 +187,6 @@ final class TerminalKeyboardBar: UIView {
     backgroundColor = Screen.surface
     autoresizingMask = .flexibleWidth
     accessibilityIdentifier = "terminal.keyboard"
-    pasteConfiguration = UIPasteConfiguration(forAccepting: NSString.self)
 
     let row = UIStackView()
     row.distribution = .fillEqually
@@ -239,29 +220,26 @@ final class TerminalKeyboardBar: UIView {
       remoteButtons.append(button)
     }
 
-    // Paste and clear sit immediately to the right of the arrow cluster.
-    let slot = UIView()
-    slot.backgroundColor = .clear
-    slot.accessibilityIdentifier = "terminal.keyboard.paste"
-    pasteIcon.contentMode = .center
-    pasteIcon.tintColor = .systemMint
-    pasteIcon.isUserInteractionEnabled = false
-    pasteIcon.accessibilityIdentifier = "terminal.keyboard.paste.icon"
-    pasteIcon.translatesAutoresizingMaskIntoConstraints = false
-    pasteControl.translatesAutoresizingMaskIntoConstraints = false
-    slot.addSubview(pasteControl)
-    slot.addSubview(pasteIcon)
-    NSLayoutConstraint.activate([
-      pasteControl.leadingAnchor.constraint(equalTo: slot.leadingAnchor),
-      pasteControl.trailingAnchor.constraint(equalTo: slot.trailingAnchor),
-      pasteControl.topAnchor.constraint(equalTo: slot.topAnchor),
-      pasteControl.bottomAnchor.constraint(equalTo: slot.bottomAnchor),
-      pasteIcon.leadingAnchor.constraint(equalTo: slot.leadingAnchor),
-      pasteIcon.trailingAnchor.constraint(equalTo: slot.trailingAnchor),
-      pasteIcon.topAnchor.constraint(equalTo: slot.topAnchor),
-      pasteIcon.bottomAnchor.constraint(equalTo: slot.bottomAnchor)
+    // A plain UIButton has no system chrome at all. UIPasteControl always
+    // paints its own capsule (clear/solid colors and blur removal all failed),
+    // so the only background-free key is one that reads the pasteboard itself.
+    let paste = UIButton(type: .system)
+    paste.setImage(UIImage(systemName: "doc.on.clipboard"), for: .normal)
+    paste.tintColor = .systemMint
+    paste.accessibilityIdentifier = "terminal.keyboard.paste"
+    paste.accessibilityLabel = "粘贴剪贴板"
+    paste.addAction(UIAction { [weak self] _ in self?.pasteFromClipboard() }, for: .touchUpInside)
+    // One-tap route to the per-app setting that silences the iOS 16 consent
+    // alert permanently. Long press only, so a normal tap still pastes.
+    paste.showsMenuAsPrimaryAction = false
+    paste.menu = UIMenu(children: [
+      UIAction(title: "打开粘贴设置", image: UIImage(systemName: "gear")) { _ in
+        guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
+        UIApplication.shared.open(url)
+      }
     ])
-    row.addArrangedSubview(slot)
+    row.addArrangedSubview(paste)
+    remoteButtons.append(paste)
 
     let clear = UIButton(type: .system)
     clear.setImage(UIImage(systemName: "xmark.circle"), for: .normal)
@@ -286,34 +264,15 @@ final class TerminalKeyboardBar: UIView {
 
   required init?(coder: NSCoder) { fatalError() }
 
-  override func layoutSubviews() {
-    super.layoutSubviews()
-    flattenPasteChrome(pasteControl)
-  }
-
-  // Some iOS versions draw the capsule as a blur view instead of a flat fill.
-  // Neutralize only that effect; the control itself stays visible and tappable.
-  private func flattenPasteChrome(_ view: UIView) {
-    for sub in view.subviews {
-      sub.layer.shadowOpacity = 0
-      if let effect = sub as? UIVisualEffectView {
-        effect.effect = nil
-        effect.backgroundColor = Screen.surface
-      }
-      flattenPasteChrome(sub)
-    }
-  }
-
-  override func paste(itemProviders: [NSItemProvider]) {
-    guard !itemProviders.isEmpty else { return }
-    onPaste?(itemProviders)
+  private func pasteFromClipboard() {
+    // hasStrings only inspects the pasteboard's patterns and never triggers
+    // the consent alert; itemProviders carries the text into Screen's async
+    // loader, the same path used by the long-press edit menu.
+    guard UIPasteboard.general.hasStrings else { return }
+    onPaste?(UIPasteboard.general.itemProviders)
   }
 
   func setReady(_ ready: Bool) {
     remoteButtons.forEach { $0.isEnabled = ready }
-    pasteControl.target = ready ? self : nil
-    pasteControl.isUserInteractionEnabled = ready
-    pasteControl.alpha = 1
-    pasteIcon.alpha = ready ? 1 : 0.4
   }
 }
