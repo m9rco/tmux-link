@@ -124,11 +124,17 @@ final class ShortcutDrawer: UIView, UIGestureRecognizerDelegate {
       keys.addArrangedSubview(button)
       button.heightAnchor.constraint(equalToConstant: 44).isActive = true
     }
-    // The keyboard row already carries Esc, Tab, Ctrl-C and the arrows. Keep
-    // only what it cannot offer, drawn without a fill like the rest of the UI.
-    // Paging uses double chevrons so the narrow panel stays legible.
+    // The keyboard row already has Esc, Tab, Ctrl-C and the arrows, but the
+    // drawer repeats up/down here so one thumb can walk through output or
+    // command history without reaching back down to the keyboard. Single
+    // chevrons move one line, double chevrons page; all keys are unfilled.
     let drawerKeys: [(TerminalKey, String?)] = [
-      (.pageUp, "chevron.up.2"), (.pageDown, "chevron.down.2"), (.enter, nil)
+      (.pageUp, "chevron.up.2"), (.pageDown, "chevron.down.2"),
+      (.up, "chevron.up"), (.down, "chevron.down"), (.enter, nil)
+    ]
+    let keyLabels: [TerminalKey: String] = [
+      .pageUp: "向上翻页", .pageDown: "向下翻页",
+      .up: "方向上", .down: "方向下"
     ]
     for (key, symbol) in drawerKeys {
       var style = UIButton.Configuration.plain()
@@ -141,9 +147,7 @@ final class ShortcutDrawer: UIView, UIGestureRecognizerDelegate {
       }
       let button = UIButton(configuration: style)
       button.accessibilityIdentifier = "terminal.key." + key.title
-      if symbol != nil {
-        button.accessibilityLabel = key == .pageUp ? "向上翻页" : "向下翻页"
-      }
+      if let label = keyLabels[key] { button.accessibilityLabel = label }
       button.addAction(UIAction { _ in press(key.rawValue) }, for: .touchUpInside)
       keys.addArrangedSubview(button)
       button.heightAnchor.constraint(equalToConstant: 44).isActive = true

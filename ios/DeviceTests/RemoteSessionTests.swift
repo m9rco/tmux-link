@@ -1039,6 +1039,29 @@ final class RemoteSessionTests: XCTestCase {
   }
 
   @MainActor
+  func testDrawerArrowKeys() throws {
+    let viewport = UIView(frame: CGRect(x: 0, y: 0, width: 360, height: 640))
+    var sent: [String] = []
+    let drawer = ShortcutDrawer(in: viewport, accent: .systemMint) { sent.append($0) }
+    drawer.setReady(true)
+    viewport.layoutIfNeeded()
+    func key(_ id: String) throws -> UIButton {
+      try XCTUnwrap(descendants(drawer).first { $0.accessibilityIdentifier == id } as? UIButton)
+    }
+    let up = try key("terminal.key.↑")
+    let down = try key("terminal.key.↓")
+    let pageUp = try key("terminal.key.PgUp")
+    let pageDown = try key("terminal.key.PgDn")
+    XCTAssertEqual(up.accessibilityLabel, "方向上")
+    XCTAssertEqual(down.accessibilityLabel, "方向下")
+    XCTAssertEqual(pageUp.accessibilityLabel, "向上翻页")
+    XCTAssertEqual(pageDown.accessibilityLabel, "向下翻页")
+    XCTAssertTrue([up, down, pageUp, pageDown].allSatisfy { $0.configuration?.image != nil })
+    for button in [up, down, pageUp, pageDown] { button.sendActions(for: .touchUpInside) }
+    XCTAssertEqual(sent, ["\u{1b}[A", "\u{1b}[B", "\u{1b}[5~", "\u{1b}[6~"])
+  }
+
+  @MainActor
   func testShortcutDrawerInShortViewport() throws {
     let viewport = UIView(frame: CGRect(x: 0, y: 0, width: 640, height: 180))
     var sent: [String] = []
@@ -1304,7 +1327,8 @@ final class RemoteSessionTests: XCTestCase {
       let screen = try XCTUnwrap(
         sequence(first: web as UIResponder, next: { $0.next }).compactMap { $0 as? Screen }.first)
       defer { screen.stop() }
-      // Esc now lives on the keyboard row; the drawer only keeps keys it lacks.
+      // Esc lives on the keyboard row; the drawer repeats the arrows for
+      // one-thumb navigation but does not duplicate Esc, Tab or Ctrl-C.
       let escape = try XCTUnwrap(
         descendants(screen.view).first { $0.accessibilityIdentifier == "terminal.keyboard.Esc" }
           as? UIButton)
@@ -1411,10 +1435,11 @@ final class RemoteSessionTests: XCTestCase {
         }
         let drawerKeys = keys.filter { $0.accessibilityIdentifier?.hasPrefix("terminal.key.") == true }
         XCTAssertEqual(drawerKeys.compactMap { $0.accessibilityIdentifier },
-                       ["terminal.key.PgUp", "terminal.key.PgDn", "terminal.key.↵"])
-        let paging = drawerKeys.prefix(2)
-        XCTAssertTrue(paging.allSatisfy { $0.configuration?.title == nil })
-        XCTAssertTrue(paging.allSatisfy { $0.configuration?.image != nil })
+                       ["terminal.key.PgUp", "terminal.key.PgDn",
+                        "terminal.key.↑", "terminal.key.↓", "terminal.key.↵"])
+        let iconKeys = drawerKeys.prefix(4)
+        XCTAssertTrue(iconKeys.allSatisfy { $0.configuration?.title == nil })
+        XCTAssertTrue(iconKeys.allSatisfy { $0.configuration?.image != nil })
         XCTAssertEqual(drawerKeys.last?.configuration?.title, "↵")
         XCTAssertTrue(drawerKeys.allSatisfy {
           ($0.configuration?.background.backgroundColor?.cgColor.alpha ?? 0) == 0
