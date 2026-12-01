@@ -62,9 +62,33 @@ final class Scene: UIResponder, UIWindowSceneDelegate {
     guard let windowScene = scene as? UIWindowScene else { return }
     for context in connectionOptions.urlContexts { clientLinks.open(context.url) }
     let window = UIWindow(windowScene: windowScene)
-    window.rootViewController = UIHostingController(
+    window.rootViewController = RootHostingController(
       rootView: Workspace(enrollment: enrollment, clientLinks: clientLinks, activity: activity))
     window.makeKeyAndVisible()
     self.window = window
   }
+}
+
+// A popped terminal can leave SwiftUI's status-bar preference behind, which
+// hides the bar on the list. The window root owns the preference instead and
+// the visible terminal toggles it from its view-controller lifecycle.
+final class RootHostingController: UIHostingController<Workspace> {
+  static weak var shared: RootHostingController?
+  private(set) var statusBarHidden = false
+
+  func setStatusBarHidden(_ hidden: Bool) {
+    guard statusBarHidden != hidden else { return }
+    statusBarHidden = hidden
+    setNeedsStatusBarAppearanceUpdate()
+  }
+
+  override var prefersStatusBarHidden: Bool { statusBarHidden }
+  override var preferredStatusBarUpdateAnimation: UIStatusBarAnimation { .fade }
+
+  override init(rootView: Workspace) {
+    super.init(rootView: rootView)
+    Self.shared = self
+  }
+
+  required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 }

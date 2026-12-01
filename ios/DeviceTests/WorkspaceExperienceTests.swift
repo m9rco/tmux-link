@@ -181,4 +181,13 @@ final class WorkspaceExperienceTests: XCTestCase {
     await fulfillment(of: [cancelled], timeout: 2)
     XCTAssertEqual(ended, 1)
   }
+
+  func testRootControllerOwnsStatusBarVisibility() {
+    let root = RootHostingController(rootView: Workspace())
+    XCTAssertFalse(root.prefersStatusBarHidden)
+    root.setStatusBarHidden(true)
+    XCTAssertTrue(root.prefersStatusBarHidden)
+    root.setStatusBarHidden(false)
+    XCTAssertFalse(root.prefersStatusBarHidden)
+  }
 }

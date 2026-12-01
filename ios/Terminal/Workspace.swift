@@ -749,7 +749,6 @@ struct TerminalView: View {
       .ignoresSafeArea(.keyboard, edges: .bottom)
       .background(Color(uiColor: Screen.surface).ignoresSafeArea())
       .toolbar(.hidden, for: .navigationBar)
-      .statusBarHidden(true)
       .persistentSystemOverlays(.hidden)
       .alert(
         "连接状态",

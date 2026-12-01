@@ -614,6 +614,18 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
     firstScrollStep = false
   }
 
+  override func viewWillAppear(_ animated: Bool) {
+    super.viewWillAppear(animated)
+    // SwiftUI keeps a popped NavigationStack destination's status-bar
+    // preference, so the window root owns it and the visible terminal toggles it.
+    RootHostingController.shared?.setStatusBarHidden(true)
+  }
+
+  override func viewWillDisappear(_ animated: Bool) {
+    super.viewWillDisappear(animated)
+    RootHostingController.shared?.setStatusBarHidden(false)
+  }
+
   override func viewDidAppear(_ animated: Bool) {
     super.viewDidAppear(animated)
     startIslandIfAvailable()
