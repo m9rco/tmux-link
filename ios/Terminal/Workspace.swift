@@ -440,10 +440,13 @@ final class SessionListModel: ObservableObject {
     let instance: String
     let value: String
   }
+  enum Phase: Equatable { case reading, ready, failed }
   @Published private(set) var sessions: [RemoteSession] = []
   @Published private(set) var indicators: [Int64: Activity] = [:]
   @Published private(set) var failure: String?
   @Published private(set) var loading = true
+  @Published private(set) var lastSynced: Date?
+  @Published private(set) var syncMilliseconds: UInt32?
   private var revision = 0
   private var fetching = false
   private var samples: [Int64: Sample] = [:]
@@ -453,10 +456,16 @@ final class SessionListModel: ObservableObject {
     self.fetch = fetch
   }
 
+  var phase: Phase {
+    if failure != nil { return .failed }
+    return loading ? .reading : .ready
+  }
+
   func refresh(_ client: ClientProfile, quietly: Bool = false) async -> [RemoteSession]? {
     if quietly && fetching { return nil }
     revision &+= 1
     let request = revision
+    let started = ContinuousClock.now
     fetching = true
     if !quietly && !loading { loading = true }
     defer {
@@ -479,14 +488,23 @@ final class SessionListModel: ObservableObject {
       sorted.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
       if sessions != sorted { sessions = sorted }
       if failure != nil { failure = nil }
+      lastSynced = Date()
+      syncMilliseconds = Self.milliseconds(since: started)
       return sessions
     } catch {
       if request == revision, !Task.isCancelled {
         clearActivity()
         failure = error.localizedDescription
+        syncMilliseconds = nil
       }
       return nil
     }
+  }
+
+  static func milliseconds(since started: ContinuousClock.Instant) -> UInt32 {
+    let (seconds, attoseconds) = started.duration(to: .now).components
+    let value = seconds * 1_000 + attoseconds / 1_000_000_000_000_000
+    return UInt32(clamping: max(0, value))
   }
 
   func clearActivity() {
@@ -618,6 +636,7 @@ private struct Sessions: View {
     }.scrollContentBackground(.hidden).background(ink).navigationTitle(client.name)
       .navigationBarTitleDisplayMode(.inline)
       .refreshable { await refresh() }
+      .safeAreaInset(edge: .bottom, spacing: 0) { statusBar }
       .toolbar {
         Button { Task { await refresh() } } label: {
           Image(systemName: "arrow.clockwise")
@@ -671,6 +690,60 @@ private struct Sessions: View {
 
   private func isManaged(_ session: RemoteSession) -> Bool {
     managed.targets.contains { $0.clientID == client.id && $0.sessionID == session.id && $0.instance == session.managedInstance }
+  }
+
+  // The list is the only screen without a terminal behind it, so its connection
+  // state would otherwise be invisible: a failed refresh just keeps stale rows.
+  private var statusBar: some View {
+    Button { Task { await refresh() } } label: {
+      HStack(spacing: 6) {
+        Circle().fill(statusTint).frame(width: 6, height: 6)
+        Text(statusTitle).font(.caption.monospaced())
+        Spacer(minLength: 8)
+        Text(statusDetail).font(.caption.monospaced()).foregroundStyle(.secondary)
+          .lineLimit(1).truncationMode(.middle)
+      }
+      .padding(.horizontal, 16).padding(.vertical, 7)
+      .frame(maxWidth: .infinity)
+      .contentShape(Rectangle())
+      .background(panel.ignoresSafeArea(edges: .bottom))
+      .overlay(alignment: .top) {
+        Rectangle().fill(Color.white.opacity(0.06)).frame(height: 0.5)
+      }
+    }
+    .buttonStyle(.plain)
+    .accessibilityIdentifier("sessions.status")
+    .accessibilityLabel("连接状态")
+    .accessibilityValue(statusTitle + "，" + statusDetail)
+  }
+
+  private var statusTint: Color {
+    switch directory.phase {
+    case .failed: return .orange
+    case .reading: return .secondary
+    case .ready: return mint
+    }
+  }
+
+  private var statusTitle: String {
+    switch directory.phase {
+    case .failed: return "连接失败"
+    case .reading: return directory.sessions.isEmpty ? "正在读取会话…" : "正在刷新…"
+    case .ready: return "已连接"
+    }
+  }
+
+  private var statusDetail: String {
+    let count = directory.sessions.count
+    if directory.phase == .failed {
+      return count > 0 ? "\(count) 个会话 · 每 5 秒重试" : "每 5 秒重试"
+    }
+    var parts = ["\(count) 个会话"]
+    if directory.phase == .ready, let ms = directory.syncMilliseconds { parts.append("同步 \(ms) ms") }
+    if let synced = directory.lastSynced {
+      parts.append(synced.formatted(date: .omitted, time: .shortened))
+    }
+    return parts.joined(separator: " · ")
   }
 
   @MainActor private func refresh(quietly: Bool = false) async {

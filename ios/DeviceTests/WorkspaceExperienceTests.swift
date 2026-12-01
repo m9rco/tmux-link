@@ -104,6 +104,30 @@ final class WorkspaceExperienceTests: XCTestCase {
     XCTAssertFalse(model.loading)
   }
 
+  func testSessionListStatusReportsReadingReadyAndFailure() async throws {
+    let client = ClientProfile()
+    var fails = false
+    let model = SessionListModel { _ in
+      if fails { throw URLError(.networkConnectionLost) }
+      return [RemoteSession(id: 1, name: "one")]
+    }
+    XCTAssertEqual(model.phase, .reading)
+    _ = await model.refresh(client)
+    XCTAssertEqual(model.phase, .ready)
+    XCTAssertNotNil(model.lastSynced)
+    XCTAssertNotNil(model.syncMilliseconds)
+    fails = true
+    _ = await model.refresh(client)
+    XCTAssertEqual(model.phase, .failed)
+    XCTAssertNil(model.syncMilliseconds)
+    XCTAssertNotNil(model.lastSynced, "失败后仍保留上次成功的同步时间")
+    XCTAssertEqual(model.sessions.count, 1)
+    fails = false
+    _ = await model.refresh(client)
+    XCTAssertEqual(model.phase, .ready)
+    XCTAssertNotNil(model.syncMilliseconds)
+  }
+
   func testBackgroundCompletionWaitsForForegroundAndUsesOneModelCall() async throws {
     let suite = "background-advice-" + UUID().uuidString
     let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
