@@ -1,5 +1,8 @@
 const term = new Terminal({
   allowProposedApi: true, // Required by the pinned Unicode provider.
+  // OSC 8 hyperlinks carry a hidden URI. Route their activation through the
+  // same host-side opener as plain URLs instead of xterm's window.open.
+  linkHandler: {activate: (_, uri) => openTerminalLink(uri)},
   cursorBlink: true,
   cursorStyle: 'bar',
   cursorWidth: 2,
@@ -219,6 +222,7 @@ const ready = document.fonts.load('14px "Terminal Symbols"', '\ue0b0')
   .then(() => {
     const area = document.querySelector('#term');
     term.open(area);
+    registerTerminalLinks(term);
     term.textarea.inputMode = 'none';
     term.textarea.addEventListener('click', event => {
       if (event.detail === 0) requestTerminalKeyboard();

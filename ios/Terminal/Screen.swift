@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import SafariServices
 import SwiftUI
 import UIKit
 import WebKit
@@ -770,10 +771,36 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
     _ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
   ) {
-    decisionHandler(
-      action.request.url
-        == Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "assets")
-        ? .allow : .cancel)
+    let local = Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "assets")
+    guard action.request.url != local else {
+      decisionHandler(.allow)
+      return
+    }
+    // Never replace the terminal page with a link target. Open it in an in-app
+    // browser so the PTY keeps its connection and the session stays attached.
+    if action.navigationType == .linkActivated,
+       let raw = action.request.url?.absoluteString, let url = Self.externalLink(raw) {
+      DispatchQueue.main.async { [weak self] in self?.openExternalLink(url) }
+    }
+    decisionHandler(.cancel)
+  }
+
+  // Terminal output is untrusted: only ordinary web links may leave the app.
+  static func externalLink(_ raw: String) -> URL? {
+    guard raw.count <= 2048, let url = URL(string: raw),
+          let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+          let host = url.host, !host.isEmpty else { return nil }
+    return url
+  }
+
+  private func openExternalLink(_ url: URL) {
+    guard presentedViewController == nil, view.window != nil else { return }
+    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    let browser = SFSafariViewController(url: url)
+    browser.overrideUserInterfaceStyle = .dark
+    browser.preferredControlTintColor = UIColor(red: 0.47, green: 0.91, blue: 0.79, alpha: 1)
+    browser.dismissButtonStyle = .close
+    present(browser, animated: true)
   }
   func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
     guard active, !completed, !started, self.navigation === navigation else { return }
@@ -977,6 +1004,9 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
     guard active, !completed, message.frameInfo.isMainFrame, let obj = message.body as? [String: Any],
           obj["connectionID"] as? Int == generation else {
       return
+    }
+    if let raw = obj["openURL"] as? String, let url = Self.externalLink(raw) {
+      openExternalLink(url)
     }
     if ready, !verifyingConnection, !backgrounded, touchPaging, let direction = obj["page"] as? String, ["up", "down"].contains(direction) {
       send(2, Data([direction == "up" ? 1 : 0]))

@@ -586,6 +586,86 @@ final class RemoteSessionTests: XCTestCase {
   }
 
   @MainActor
+  func testTerminalURLDetectionTrimsPunctuationAndRejectsOtherSchemes() async throws {
+    let (web, controller) = try await loadBundledTerminal()
+    defer { controller.dismiss(animated: false) }
+    let checks = try await web.callAsyncJavaScript(#"""
+      await ready;
+      const urls = text => findTerminalURLs(text).map(match => match.url);
+      const wrapped = urls('see https://example.com/a_(b) and (https://example.org/x).');
+      const cjk = urls('（https://example.com/path） 中文 https://例子.测试/页?a=1&b=2。');
+      return [
+        JSON.stringify(wrapped) === JSON.stringify(['https://example.com/a_(b)',
+                                                   'https://example.org/x']),
+        JSON.stringify(cjk) === JSON.stringify(['https://example.com/path',
+                                               'https://例子.测试/页?a=1&b=2']),
+        urls('ftp://x file:///etc/passwd javascript:alert(1) http://').length === 0,
+        sanitizeTerminalURL('https://example.com/a') !== null,
+        sanitizeTerminalURL('javascript:alert(1)') === null,
+        sanitizeTerminalURL('https://') === null,
+        sanitizeTerminalURL('x'.repeat(3000)) === null
+      ];
+      """#, arguments: [:], in: nil, contentWorld: .page) as? [Bool]
+    XCTAssertEqual(checks, Array(repeating: true, count: 7))
+  }
+
+  @MainActor
+  func testTerminalURLTapResolvesSoftWrappedRows() async throws {
+    let (web, controller) = try await loadBundledTerminal()
+    defer { controller.dismiss(animated: false) }
+    let checks = try await web.callAsyncJavaScript(#"""
+      await ready;
+      // Always longer than two rows, whatever the device's column count is.
+      const url = 'https://example.com/' + 'a'.repeat(term.cols * 2);
+      await new Promise(done => term.write('\x1b[2J\x1b[Hsee ' + url + ' END', done));
+      const buffer = term.buffer.active;
+      const base = buffer.viewportY;
+      let firstRow = -1;
+      for (let y = base; y < base + term.rows; y++) {
+        if (buffer.getLine(y)?.translateToString(true).includes('see')) { firstRow = y; break; }
+      }
+      const links = firstRow < 0 ? [] : terminalLinksInLine(term, firstRow);
+      const start = links[0]?.range.start;
+      const onStart = start ? terminalLinkAt(term, {row: start.y - 1 - base, col: start.x - 1}) : null;
+      // The URL wraps at least once; a tap on the continuation must resolve it too.
+      const onWrap = start ? terminalLinkAt(term, {row: start.y - base, col: 0}) : null;
+      const plain = terminalLinkAt(term, {row: 0, col: 1});
+      let provided = 0;
+      if (start) terminalLinkProvider.provideLinks(start.y, offered => {
+        provided = offered?.length ?? 0;
+      });
+      // A wrapped URL is only offered on its starting row.
+      let offeredOnWrap = 0;
+      if (start) terminalLinkProvider.provideLinks(start.y + 1, offered => {
+        offeredOnWrap = offered?.length ?? 0;
+      });
+      return [
+        links.length === 1,
+        links[0]?.text === url,
+        start?.y === firstRow + 1,
+        links[0]?.range.end.y > links[0]?.range.start.y,
+        onStart === url,
+        onWrap === url,
+        plain === null,
+        provided === 1,
+        offeredOnWrap === 0
+      ];
+      """#, arguments: [:], in: nil, contentWorld: .page) as? [Bool]
+    XCTAssertEqual(checks, Array(repeating: true, count: 9))
+  }
+
+  func testExternalLinkOnlyAllowsWebURLs() {
+    XCTAssertEqual(Screen.externalLink("https://example.com/a?b=1")?.absoluteString,
+                   "https://example.com/a?b=1")
+    XCTAssertEqual(Screen.externalLink("http://192.168.1.5:3000/")?.host, "192.168.1.5")
+    XCTAssertNil(Screen.externalLink("javascript:alert(1)"))
+    XCTAssertNil(Screen.externalLink("file:///etc/passwd"))
+    XCTAssertNil(Screen.externalLink("tmuxlink://pair?x=1"))
+    XCTAssertNil(Screen.externalLink("https://"))
+    XCTAssertNil(Screen.externalLink(String(repeating: "a", count: 3000)))
+  }
+
+  @MainActor
   func testDecisionScreenSeparatesLivePromptFromHistoryAndConcealedCells() async throws {
     let (web, controller) = try await loadBundledTerminal()
     defer { controller.dismiss(animated: false) }

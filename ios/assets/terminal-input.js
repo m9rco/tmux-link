@@ -237,7 +237,19 @@ function installSelectionTouches(area) {
       const tap = start && event.timeStamp - start.time < 320 &&
         Math.hypot(t.clientX - start.x, t.clientY - start.y) < 12;
       lastTap = tap ? {x: t.clientX, y: t.clientY, time: event.timeStamp, span: start.span} : null;
-      if (tap) { term.focus(); requestTerminalKeyboard(); }
+      if (tap) {
+        const link = terminalLinkAt(term, terminalPoint(start.x, start.y));
+        if (link) {
+          // Opening a URL must not focus the textarea or raise the keyboard.
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          lastTap = null;
+          openTerminalLink(link);
+        } else {
+          term.focus();
+          requestTerminalKeyboard();
+        }
+      }
       if (tap && inputSelection) { term.clearSelection(); inputSelection = null; }
     }
     start = null;
