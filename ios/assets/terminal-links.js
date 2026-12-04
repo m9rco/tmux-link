@@ -104,24 +104,88 @@ function terminalLinkContains(link, position, cols) {
 
 let terminalLinkProvider = null;
 
-function terminalLinkAt(term, point) {
-  const buffer = term.buffer.active;
-  const absoluteRow = buffer.viewportY + point.row;
-  const position = (absoluteRow + 1) * term.cols + (point.col + 1);
-  const plain = terminalLinksInLine(term, absoluteRow)
-    .find(link => terminalLinkContains(link, position, term.cols));
-  if (plain) return plain.text;
+// TUI composers (ratatui, bubbletea, ...) lay out long text row by row instead
+// of letting the terminal wrap it, so a single URL becomes several independent
+// buffer lines. Read cells together with their column spans to stitch such a
+// chain back together, including wide characters.
+function terminalRowCells(term, y) {
+  const line = term.buffer.active.getLine(y);
+  if (!line) return null;
+  let text = '';
+  const colOf = [], ends = [];
+  for (let x = 0; x < term.cols;) {
+    const cell = line.getCell(x);
+    if (!cell) break;
+    const width = Math.max(1, cell.getWidth());
+    const chars = cell.getChars() || ' '.repeat(width);
+    for (let i = 0; i < chars.length; i++) { colOf.push(x); ends.push(x + width - 1); }
+    text += chars;
+    x += width;
+  }
+  return {text, colOf, ends};
+}
 
-  // OSC 8 hyperlinks keep the URI on the cell attributes rather than in the
-  // visible text. xterm's own provider can resolve it; this is a read-only
-  // lookup that simply degrades to "no link" if the internals ever change.
+const terminalURLSegment = /^[^\s<>"'`\\^{}|，。；：！？、（）【】「」《》]+$/;
+const terminalURLStart = /https?:\/\//i;
+
+function terminalURLSegmentText(text) {
+  const body = text.replace(/\s+$/, '');
+  return body.length && !/^\s/.test(body) && terminalURLSegment.test(body) ? body : null;
+}
+
+function terminalURLChain(term, row) {
+  const buffer = term.buffer.active;
+  let start = -1, from = 0;
+  for (let y = row; y >= 0 && row - y <= 64; y--) {
+    const data = terminalRowCells(term, y);
+    if (!data) break;
+    const body = data.text.replace(/\s+$/, '');
+    const match = terminalURLStart.exec(body);
+    if (match && terminalURLSegment.test(body.slice(match.index))) {
+      start = y; from = match.index; break;
+    }
+    // Only a row made entirely of URL characters can precede the first row.
+    if (!terminalURLSegmentText(body)) break;
+  }
+  if (start < 0) return null;
+  const first = terminalRowCells(term, start);
+  const firstBody = first.text.replace(/\s+$/, '');
+  let text = firstBody.slice(from);
+  const segments = [{row: start, fromCol: first.colOf[from],
+                     toCol: first.ends[Math.max(from, firstBody.length - 1)]}];
+  for (let y = start + 1; y < buffer.length && y - start <= 64; y++) {
+    const data = terminalRowCells(term, y);
+    if (!data) break;
+    const body = terminalURLSegmentText(data.text);
+    // A row starting a new URL ends this chain; prose and blank lines already
+    // fail the segment test because they contain spaces.
+    if (!body || terminalURLStart.test(body.slice(0, 8))) break;
+    text += body;
+    segments.push({row: y, fromCol: data.colOf[0], toCol: data.ends[body.length - 1]});
+  }
+  const url = sanitizeTerminalURL(trimTerminalURL(text));
+  if (!url) return null;
+  const last = segments[segments.length - 1];
+  return {text: url, segments,
+    range: {start: {x: segments[0].fromCol + 1, y: start + 1},
+            end: {x: last.toCol + 1, y: last.row + 1}}};
+}
+
+function terminalChainContains(chain, row, col) {
+  return chain.segments.some(s => s.row === row && col >= s.fromCol && col <= s.toCol);
+}
+
+// OSC 8 hyperlinks keep the URI on the cell attributes rather than in the
+// visible text. xterm's own provider can resolve it; this is a read-only
+// lookup that simply degrades to "no link" if the internals ever change.
+function terminalOSCLinkAt(term, row, position) {
   const service = term._core?._linkProviderService;
   const providers = service?.linkProviders?.values ? [...service.linkProviders.values()] : [];
   for (const provider of providers) {
     if (provider === terminalLinkProvider) continue;
     let hit;
     try {
-      provider.provideLinks(absoluteRow + 1, links => {
+      provider.provideLinks(row + 1, links => {
         hit = links?.find(link => terminalLinkContains(link, position, term.cols) &&
           sanitizeTerminalURL(link.text));
       });
@@ -129,6 +193,21 @@ function terminalLinkAt(term, point) {
     if (hit) return sanitizeTerminalURL(hit.text);
   }
   return null;
+}
+
+function terminalLinkAt(term, point) {
+  const buffer = term.buffer.active;
+  const absoluteRow = buffer.viewportY + point.row;
+  const position = (absoluteRow + 1) * term.cols + (point.col + 1);
+  // An explicit OSC 8 URI is authoritative: its label may be a short word or
+  // just one fragment of a much longer address.
+  const explicit = terminalOSCLinkAt(term, absoluteRow, position);
+  if (explicit) return explicit;
+  const chain = terminalURLChain(term, absoluteRow);
+  if (chain && terminalChainContains(chain, absoluteRow, point.col)) return chain.text;
+  const plain = terminalLinksInLine(term, absoluteRow)
+    .find(link => terminalLinkContains(link, position, term.cols));
+  return plain?.text ?? null;
 }
 
 function openTerminalLink(url) {
@@ -139,8 +218,15 @@ function openTerminalLink(url) {
 function registerTerminalLinks(term) {
   terminalLinkProvider = {
     provideLinks(y, callback) {
-      // A wrapped URL belongs to the row where it starts; returning it from
-      // every row would make xterm draw the same underline several times.
+      // A split URL is offered once, on its starting row, with a range covering
+      // every row so the hover underline follows the whole address.
+      const chain = terminalURLChain(term, y - 1);
+      if (chain && chain.range.start.y === y) {
+        callback([{text: chain.text, range: chain.range,
+          activate: () => openTerminalLink(chain.text),
+          hover: () => {}, leave: () => {}}]);
+        return;
+      }
       callback(terminalLinksInLine(term, y - 1)
         .filter(link => link.range.start.y === y)
         .map(link => ({

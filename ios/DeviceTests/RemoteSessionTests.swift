@@ -654,6 +654,40 @@ final class RemoteSessionTests: XCTestCase {
     XCTAssertEqual(checks, Array(repeating: true, count: 9))
   }
 
+  @MainActor
+  func testTerminalURLChainRebuildsTUIHardWrappedRows() async throws {
+    let (web, controller) = try await loadBundledTerminal()
+    defer { controller.dismiss(animated: false) }
+    let checks = try await web.callAsyncJavaScript(#"""
+      await ready;
+      const url = 'https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=' +
+        'abc123.apps.googleusercontent.com&state=' + 'Z'.repeat(120);
+      const write = text => new Promise(done => term.write(text, done));
+      const chunks = [];
+      for (let i = 0; i < url.length; i += term.cols) chunks.push(url.slice(i, i + term.cols));
+      // TUI composers emit each slice as its own row, not a soft wrap.
+      await write('\x1b[?1049h\x1b[2J\x1b[H' + chunks.join('\r\n'));
+      const middle = Math.min(2, chunks.length - 1);
+      const first = terminalLinkAt(term, {row: 0, col: 10});
+      const mid = terminalLinkAt(term, {row: middle, col: 2});
+      const last = terminalLinkAt(term, {row: chunks.length - 1, col: 2});
+      // An explicit OSC 8 URI must win over the visible text fragment.
+      const tagged = chunks.map(c => '\x1b]8;;' + url + '\x1b\\' + c + '\x1b]8;;\x1b\\');
+      await write('\x1b[2J\x1b[H' + tagged.join('\r\n'));
+      const oscFirst = terminalLinkAt(term, {row: 0, col: 10});
+      const oscMid = terminalLinkAt(term, {row: middle, col: 2});
+      // Prose below the link must not be absorbed into the URL.
+      const short = 'https://example.com/auth?state=abc';
+      await write('\x1b[2J\x1b[H' + short + '\r\n' + 'After authenticating, copy the code');
+      const single = terminalLinkAt(term, {row: 0, col: 10});
+      const below = terminalLinkAt(term, {row: 1, col: 5});
+      return [first === url, mid === url, last === url,
+              oscFirst === url, oscMid === url,
+              single === short, below === null];
+      """#, arguments: [:], in: nil, contentWorld: .page) as? [Bool]
+    XCTAssertEqual(checks, Array(repeating: true, count: 7))
+  }
+
   func testExternalLinkOnlyAllowsWebURLs() {
     XCTAssertEqual(Screen.externalLink("https://example.com/a?b=1")?.absoluteString,
                    "https://example.com/a?b=1")
