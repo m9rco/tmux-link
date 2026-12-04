@@ -794,7 +794,23 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
   }
 
   private func openExternalLink(_ url: URL) {
-    guard presentedViewController == nil, view.window != nil else { return }
+    guard view.window != nil else { return }
+    // A leftover sheet (or a browser opened earlier) would silently swallow
+    // the present call. Replace it instead of dropping the tap.
+    if let presented = presentedViewController {
+      presented.dismiss(animated: false) { [weak self] in self?.presentBrowser(url) }
+      return
+    }
+    presentBrowser(url)
+  }
+
+  private func presentBrowser(_ url: URL) {
+    guard presentedViewController == nil, view.window != nil else {
+      // Never let the tap disappear: fall back to the system browser, which
+      // also has the user's Google sign-in state for OAuth pages.
+      UIApplication.shared.open(url, options: [:])
+      return
+    }
     UIImpactFeedbackGenerator(style: .light).impactOccurred()
     let browser = SFSafariViewController(url: url)
     browser.overrideUserInterfaceStyle = .dark
@@ -1001,12 +1017,16 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
   func userContentController(
     _ controller: WKUserContentController, didReceive message: WKScriptMessage
   ) {
+    // A link tap must still work while a reconnect changes the generation, so
+    // handle it before that guard. The URL is whitelisted independently.
+    if message.frameInfo.isMainFrame, let obj = message.body as? [String: Any],
+       let raw = obj["openURL"] as? String, let url = Self.externalLink(raw) {
+      openExternalLink(url)
+      return
+    }
     guard active, !completed, message.frameInfo.isMainFrame, let obj = message.body as? [String: Any],
           obj["connectionID"] as? Int == generation else {
       return
-    }
-    if let raw = obj["openURL"] as? String, let url = Self.externalLink(raw) {
-      openExternalLink(url)
     }
     if ready, !verifyingConnection, !backgrounded, touchPaging, let direction = obj["page"] as? String, ["up", "down"].contains(direction) {
       send(2, Data([direction == "up" ? 1 : 0]))

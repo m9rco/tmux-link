@@ -171,8 +171,49 @@ function terminalURLChain(term, row) {
             end: {x: last.toCol + 1, y: last.row + 1}}};
 }
 
-function terminalChainContains(chain, row, col) {
-  return chain.segments.some(s => s.row === row && col >= s.fromCol && col <= s.toCol);
+// A TUI row is usually filled edge to edge by the address, so requiring an
+// exact column makes a tap miss on the padding and on wide glyphs. Hit test by
+// row instead: only rows built entirely from URL characters join a chain.
+function terminalChainContains(chain, row) {
+  return chain.segments.some(s => s.row === row);
+}
+
+// Last resort for panes that pad, frame or style individual rows: walk the
+// visible viewport, join every run of URL-character rows that starts with
+// http(s):// and return the longest address covering the tapped row.
+function terminalVisibleURL(term, row) {
+  const buffer = term.buffer.active;
+  const top = Math.max(0, Math.min(buffer.viewportY, Math.max(0, buffer.length - 1)));
+  const bottom = Math.min(buffer.length, top + term.rows);
+  let text = '', rows = [], best = null;
+  const keep = () => {
+    const url = sanitizeTerminalURL(trimTerminalURL(text));
+    if (url && rows.includes(row) && (!best || url.length > best.length)) best = url;
+  };
+  for (let y = top; y <= bottom; y++) {
+    const data = y < bottom ? terminalRowCells(term, y) : null;
+    const body = data ? data.text
+      .replace(/^[\s│┃▏▎┆|]+/, '').replace(/[\s│┃▏▎┆|]+$/, '') : '';
+    if (!text) {
+      const match = terminalURLStart.exec(body);
+      if (match && terminalURLSegment.test(body.slice(match.index))) {
+        text = body.slice(match.index); rows = [y];
+      }
+      continue;
+    }
+    if (body && terminalURLSegment.test(body) && !terminalURLStart.test(body.slice(0, 8))) {
+      text += body; rows.push(y);
+      continue;
+    }
+    keep();
+    text = ''; rows = [];
+    const match = terminalURLStart.exec(body);
+    if (match && terminalURLSegment.test(body.slice(match.index))) {
+      text = body.slice(match.index); rows = [y];
+    }
+  }
+  keep();
+  return best;
 }
 
 // OSC 8 hyperlinks keep the URI on the cell attributes rather than in the
@@ -199,12 +240,14 @@ function terminalLinkAt(term, point) {
   const buffer = term.buffer.active;
   const absoluteRow = buffer.viewportY + point.row;
   const position = (absoluteRow + 1) * term.cols + (point.col + 1);
-  // An explicit OSC 8 URI is authoritative: its label may be a short word or
-  // just one fragment of a much longer address.
+  // OSC 8 URIs, reassembled hard-wrapped rows and the viewport scan can each
+  // hold only a fragment of the address. Prefer the most complete one.
   const explicit = terminalOSCLinkAt(term, absoluteRow, position);
-  if (explicit) return explicit;
   const chain = terminalURLChain(term, absoluteRow);
-  if (chain && terminalChainContains(chain, absoluteRow, point.col)) return chain.text;
+  const chainHit = chain && terminalChainContains(chain, absoluteRow) ? chain.text : null;
+  const visible = terminalVisibleURL(term, absoluteRow);
+  const candidates = [chainHit, visible, explicit].filter(Boolean);
+  if (candidates.length) return candidates.reduce((a, b) => b.length > a.length ? b : a);
   const plain = terminalLinksInLine(term, absoluteRow)
     .find(link => terminalLinkContains(link, position, term.cols));
   return plain?.text ?? null;
