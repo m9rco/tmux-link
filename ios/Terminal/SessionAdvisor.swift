@@ -193,6 +193,9 @@ enum SessionAdvisor {
       let oversized = badRequest ? SessionAdvisorError.requestRejected : .invalidResponse
       guard response.expectedContentLength <= Int64(bound) else { throw oversized }
       var data = Data()
+      if response.expectedContentLength > 0 {
+        data.reserveCapacity(min(bound, Int(response.expectedContentLength)))
+      }
       for try await byte in bytes {
         guard data.count < bound else { throw oversized }
         data.append(byte)

@@ -3,7 +3,22 @@ import Foundation
 import Security
 
 enum Identity {
+  private static let cacheLock = NSLock()
+  private static var cachedKey: Curve25519.Signing.PrivateKey?
+
+  static func clearCache() {
+    cacheLock.lock()
+    cachedKey = nil
+    cacheLock.unlock()
+  }
+
   static func load() throws -> Curve25519.Signing.PrivateKey {
+    cacheLock.lock()
+    if let cached = cachedKey {
+      cacheLock.unlock()
+      return cached
+    }
+    cacheLock.unlock()
     let query: [String: Any] = [
       kSecClass as String: kSecClassGenericPassword,
       kSecAttrService as String: "dev.tmuxlink.identity", kSecAttrAccount as String: "ssh-ed25519",
@@ -13,7 +28,11 @@ enum Identity {
     lookup[kSecReturnData as String] = true
     let status = SecItemCopyMatching(lookup as CFDictionary, &item)
     if status == errSecSuccess, let data = item as? Data {
-      return try .init(rawRepresentation: data)
+      let key = try Curve25519.Signing.PrivateKey(rawRepresentation: data)
+      cacheLock.lock()
+      cachedKey = key
+      cacheLock.unlock()
+      return key
     }
     guard status == errSecItemNotFound else {
       throw NSError(domain: NSOSStatusErrorDomain, code: Int(status))
@@ -26,6 +45,9 @@ enum Identity {
     guard saved == errSecSuccess else {
       throw NSError(domain: NSOSStatusErrorDomain, code: Int(saved))
     }
+    cacheLock.lock()
+    cachedKey = key
+    cacheLock.unlock()
     return key
   }
 

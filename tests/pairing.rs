@@ -193,6 +193,129 @@ async fn outbound_pairing_requires_approval_and_binds_each_device() -> Result<()
     Ok(())
 }
 
+#[tokio::test]
+async fn broker_prunes_dead_tunnels_and_prefers_freshest_standby() -> Result<()> {
+    let directory = std::env::temp_dir().join(format!("tmuxlink-broker-{}", pairing::secret()?));
+    std::fs::create_dir(&directory)?;
+    let token = pairing::secret()?;
+    let code = pairing::secret()?;
+    let host = HostInfo {
+        name: "tunnel-health".into(),
+        user: "alice".into(),
+        pin: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+    };
+    let server = start(&directory);
+    let reply = rpc(
+        &server,
+        "/tmux-link/register",
+        None,
+        &Request::Register {
+            token: token.clone(),
+            code: code.clone(),
+            host: host.clone(),
+        },
+    )
+    .await?;
+    let id = reply.id;
+    let phone = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    assert!(
+        rpc(
+            &server,
+            "/tmux-link/pair",
+            Some("A11CE"),
+            &Request::Approve {
+                code,
+                pin: host.pin,
+                phone_key: phone.into(),
+            }
+        )
+        .await?
+        .approved
+    );
+
+    // 1. Register a standby tunnel and drop it; Ready must detect it is gone.
+    let mut dead = connect(&server, "/tmux-link/tunnel", None).await?;
+    pairing::write(
+        &mut dead,
+        &Request::Tunnel {
+            token: token.clone(),
+        },
+    )
+    .await?;
+    assert!(pairing::read::<Reply>(&mut dead).await?.approved);
+    assert!(
+        rpc(
+            &server,
+            "/tmux-link/pair",
+            Some("A11CE"),
+            &Request::Ready { id: id.clone() }
+        )
+        .await?
+        .ready
+    );
+    drop(dead);
+    let mut pruned = false;
+    for _ in 0..30 {
+        let state = rpc(
+            &server,
+            "/tmux-link/pair",
+            Some("A11CE"),
+            &Request::Ready { id: id.clone() },
+        )
+        .await?;
+        if !state.ready {
+            pruned = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(pruned, "closed standby tunnel was not pruned");
+
+    // 2. Register an unresponsive older tunnel, then a fresh healthy one.
+    // Connecting must immediately pick the fresh tunnel without waiting 3s.
+    let mut stale = connect(&server, "/tmux-link/tunnel", None).await?;
+    pairing::write(
+        &mut stale,
+        &Request::Tunnel {
+            token: token.clone(),
+        },
+    )
+    .await?;
+    assert!(pairing::read::<Reply>(&mut stale).await?.approved);
+
+    let mut fresh = connect(&server, "/tmux-link/tunnel", None).await?;
+    pairing::write(&mut fresh, &Request::Tunnel { token }).await?;
+    assert!(pairing::read::<Reply>(&mut fresh).await?.approved);
+
+    let id_copy = id.clone();
+    let fresh_worker = tokio::spawn(async move {
+        let ready: Reply = pairing::read(&mut fresh).await?;
+        assert_eq!(ready.id, id_copy);
+        assert!(ready.ready);
+        pairing::write(&mut fresh, &ready).await?;
+        fresh.write_all(b"fresh").await?;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        Ok::<_, anyhow::Error>(())
+    });
+
+    let started = tokio::time::Instant::now();
+    let mut terminal = connect(&server, &format!("/tmux-link/session/{id}"), Some("A11CE")).await?;
+    let mut actual = [0u8; 5];
+    terminal.read_exact(&mut actual).await?;
+    assert_eq!(&actual, b"fresh");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "broker stalled on stale tunnel instead of picking freshest: {:?}",
+        started.elapsed()
+    );
+    drop(terminal);
+    drop(stale);
+    fresh_worker.await??;
+    drop(server);
+    std::fs::remove_dir_all(directory)?;
+    Ok(())
+}
+
 #[test]
 fn public_keys_cannot_inject_authorized_key_options() {
     assert!(pairing::public_key("restrict ssh-ed25519 abc").is_err());

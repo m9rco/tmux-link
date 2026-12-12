@@ -42,6 +42,16 @@ enum RelayIdentity {
   private static let service = "dev.tmuxlink.relay-identity"
   private static let enrolledHosts = "relay.enrolled.hosts.v1"
   private static let deviceKey = "enrollment.p256"
+  private static let cacheLock = NSLock()
+  private static var profileCache: [UUID: RelayCredential] = [:]
+  private static var hostCache: [String: RelayCredential] = [:]
+
+  static func clearCache() {
+    cacheLock.lock()
+    profileCache.removeAll()
+    hostCache.removeAll()
+    cacheLock.unlock()
+  }
 
   private static func query(_ account: String) -> [String: Any] {
     [
@@ -119,6 +129,9 @@ enum RelayIdentity {
     else { throw RelayError("注册文件中的中转主机名无效") }
     try validate(item.certificate, for: key)
     try write(item.certificate, account: "host." + host)
+    cacheLock.lock()
+    hostCache[host] = RelayCredential(host: host, certificate: item.certificate, privateKey: key.derRepresentation)
+    cacheLock.unlock()
     let known = UserDefaults.standard.stringArray(forKey: enrolledHosts) ?? []
     if !known.contains(host) { UserDefaults.standard.set(known + [host], forKey: enrolledHosts) }
     try FileManager.default.removeItem(at: manifest)
@@ -132,9 +145,15 @@ enum RelayIdentity {
 
   static func save(_ credential: RelayCredential, for id: UUID) throws {
     try write(try PropertyListEncoder().encode(credential), account: "profile." + id.uuidString)
+    cacheLock.lock()
+    profileCache[id] = credential
+    cacheLock.unlock()
   }
 
   static func remove(_ id: UUID) {
+    cacheLock.lock()
+    profileCache.removeValue(forKey: id)
+    cacheLock.unlock()
     SecItemDelete(query("profile." + id.uuidString) as CFDictionary)
   }
 
@@ -146,17 +165,36 @@ enum RelayIdentity {
   static func resolve(_ client: ClientProfile) throws -> RelayCredential? {
     let host = client.relayHost
     if client.importedIdentity == true {
-      guard let data = try read("profile." + client.id.uuidString) else {
-        throw RelayError("请重新导入客户端证书")
+      cacheLock.lock()
+      let cached = profileCache[client.id]
+      cacheLock.unlock()
+      let credential: RelayCredential
+      if let cached {
+        credential = cached
+      } else {
+        guard let data = try read("profile." + client.id.uuidString) else {
+          throw RelayError("请重新导入客户端证书")
+        }
+        credential = try PropertyListDecoder().decode(RelayCredential.self, from: data)
+        cacheLock.lock()
+        profileCache[client.id] = credential
+        cacheLock.unlock()
       }
-      let credential = try PropertyListDecoder().decode(RelayCredential.self, from: data)
       guard credential.host == host else { throw RelayError("服务器地址已更改，请为该地址重新导入证书") }
       return credential
     }
+    cacheLock.lock()
+    let cachedHost = hostCache[host]
+    cacheLock.unlock()
+    if let cachedHost { return cachedHost }
     if let cert = try read("host." + host), let raw = try read(deviceKey) {
       let key = try P256.Signing.PrivateKey(rawRepresentation: raw)
       try validate(cert, for: key)
-      return RelayCredential(host: host, certificate: cert, privateKey: key.derRepresentation)
+      let credential = RelayCredential(host: host, certificate: cert, privateKey: key.derRepresentation)
+      cacheLock.lock()
+      hostCache[host] = credential
+      cacheLock.unlock()
+      return credential
     }
     guard !requiresDeviceCertificate(client)
     else { throw RelayError("此客户端需要 mTLS 设备证书，请在客户端配置中导入") }
@@ -274,40 +312,71 @@ struct TerminalTransport {
     return (pane.id, pane.instance)
   }
 
+  private final class SocketCancelHandle: @unchecked Sendable {
+    private let lock = NSLock()
+    private var fd: Int32
+
+    init(_ fd: Int32) { self.fd = fd }
+
+    func cancel() {
+      lock.lock()
+      let current = fd
+      lock.unlock()
+      if current >= 0 { _ = Darwin.shutdown(current, SHUT_RDWR) }
+    }
+
+    func release() {
+      lock.lock()
+      fd = -1
+      lock.unlock()
+    }
+  }
+
   private static func read(_ client: ClientProfile, target: Int64, snapshotV2: Bool = false, managedAction: String? = nil, advice: PhoneAdviceExchange? = nil, contextPID: UInt32? = nil) async throws -> Data {
+    try Task.checkCancellation()
     let connection = try TerminalTransport(client)
     var pair: [Int32] = [-1, -1]
     guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else {
       throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
     }
     let reader = FileHandle(fileDescriptor: pair[0], closeOnDealloc: true)
+    let cancelHandle = SocketCancelHandle(pair[0])
     let worker = pair[1]
-    // Both the FFI call and file read block. Drain concurrently outside the
-    // cooperative executor, including on devices with a small thread pool.
-    async let message: String? = withCheckedContinuation { continuation in
-      DispatchQueue.global(qos: .userInitiated).async {
-        continuation.resume(returning: connection.run(worker, target: target, snapshotV2: snapshotV2, managedAction: managedAction, advice: advice, contextPID: contextPID))
+    return try await withTaskCancellationHandler {
+      // Both the FFI call and file read block. Drain concurrently outside the
+      // cooperative executor, including on devices with a small thread pool.
+      async let message: String? = withCheckedContinuation { continuation in
+        DispatchQueue.global(qos: .userInitiated).async {
+          continuation.resume(returning: connection.run(worker, target: target, snapshotV2: snapshotV2, managedAction: managedAction, advice: advice, contextPID: contextPID))
+        }
       }
-    }
-    let data: Data = try await withCheckedThrowingContinuation { continuation in
-      DispatchQueue.global(qos: .userInitiated).async {
-        defer { try? reader.close() }
-        continuation.resume(with: Result { try reader.readToEnd() ?? Data() })
+      let data: Data = try await withCheckedThrowingContinuation { continuation in
+        DispatchQueue.global(qos: .userInitiated).async {
+          defer {
+            cancelHandle.release()
+            try? reader.close()
+          }
+          continuation.resume(with: Result { try reader.readToEnd() ?? Data() })
+        }
       }
-    }
-    if let error = await message {
-      switch error {
-      case "managed unsupported": throw RelayError("远端节点需要更新 tmux-link-agent 才能使用托管。")
-      case "managed session changed": throw RelayError("当前会话或窗格已切换，请返回会话列表刷新。")
-      case "managed unavailable": throw RelayError("节点未能完成托管请求。请刷新会话，并检查节点上的托管状态。")
-      case "snapshot unsupported": throw RelayError("远端代理不支持读取窗格，请更新 tmux-link-agent。")
-      case "snapshot pane in mode": throw RelayError("请先退出 tmux 的复制或选择模式，再读取当前窗格。")
-      case "snapshot exceeds capture limit": throw RelayError("这个窗格的数据量超出节点读取上限。请进入会话，点「决策」读取当前画面。")
-      case "snapshot unavailable": throw RelayError("无法读取所选窗格，会话可能已经关闭或切换。")
-      default: throw RelayError(error)
+      if let error = await message {
+        if Task.isCancelled || error == "request cancelled" { throw CancellationError() }
+        switch error {
+        case "managed unsupported": throw RelayError("远端节点需要更新 tmux-link-agent 才能使用托管。")
+        case "managed session changed": throw RelayError("当前会话或窗格已切换，请返回会话列表刷新。")
+        case "managed unavailable": throw RelayError("节点未能完成托管请求。请刷新会话，并检查节点上的托管状态。")
+        case "snapshot unsupported": throw RelayError("远端代理不支持读取窗格，请更新 tmux-link-agent。")
+        case "snapshot pane in mode": throw RelayError("请先退出 tmux 的复制或选择模式，再读取当前窗格。")
+        case "snapshot exceeds capture limit": throw RelayError("这个窗格的数据量超出节点读取上限。请进入会话，点「决策」读取当前画面。")
+        case "snapshot unavailable": throw RelayError("无法读取所选窗格，会话可能已经关闭或切换。")
+        default: throw RelayError(error)
+        }
       }
+      try Task.checkCancellation()
+      return data
+    } onCancel: {
+      cancelHandle.cancel()
     }
-    return data
   }
 
   // Rust owns the supplied descriptor until return, on both success and error.

@@ -50,33 +50,120 @@ struct ListedSession {
     session: client::Handle<PinnedHost>,
 }
 
-// Only the most recently listed machine needs a standby transport. Removing the
-// handle under the lock gives one caller exclusive ownership of that connection.
-static LISTED: Mutex<Option<ListedSession>> = Mutex::new(None);
-const LIST_HANDOFF: Duration = Duration::from_secs(20);
+struct PoolState {
+    entries: Vec<ListedSession>,
+    reaper_running: bool,
+}
 
-pub(super) fn offer(peer: PeerKey, session: client::Handle<PinnedHost>) {
-    let expires = Instant::now() + LIST_HANDOFF;
-    *LISTED.lock().unwrap() = Some(ListedSession {
-        peer,
-        expires,
-        session,
-    });
-    tokio::spawn(async move {
-        sleep_until(expires).await;
-        LISTED
-            .lock()
-            .unwrap()
-            .take_if(|entry| entry.expires <= Instant::now());
+// Keep a small bounded pool of idle SSH transports across recent peers while
+// still giving each caller exclusive ownership of the handle it checks out
+// (required when the remote sshd enforces MaxSessions=1).
+static LISTED: Mutex<PoolState> = Mutex::new(PoolState {
+    entries: Vec::new(),
+    reaper_running: false,
+});
+const LIST_HANDOFF: Duration = Duration::from_secs(20);
+const MAX_IDLE_SESSIONS: usize = 4;
+
+fn disconnect_soon(sessions: Vec<client::Handle<PinnedHost>>) {
+    for session in sessions {
+        if !session.is_closed() {
+            tokio::spawn(async move {
+                let _ = timeout(
+                    Duration::from_secs(1),
+                    session.disconnect(russh::Disconnect::ByApplication, "", "en"),
+                )
+                .await;
+            });
+        }
+    }
+}
+
+fn prune_locked(entries: &mut Vec<ListedSession>, now: Instant) -> Vec<client::Handle<PinnedHost>> {
+    let mut dropped = Vec::new();
+    let mut i = 0;
+    while i < entries.len() {
+        if entries[i].expires <= now || entries[i].session.is_closed() {
+            let entry = entries.remove(i);
+            if !entry.session.is_closed() {
+                dropped.push(entry.session);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    dropped
+}
+
+fn ensure_reaper() {
+    tokio::spawn(async {
+        loop {
+            let (next_expiry, dropped) = {
+                let mut pool = LISTED.lock().unwrap();
+                let now = Instant::now();
+                let dropped = prune_locked(&mut pool.entries, now);
+                let next = pool.entries.iter().map(|e| e.expires).min();
+                if next.is_none() {
+                    pool.reaper_running = false;
+                }
+                (next, dropped)
+            };
+            disconnect_soon(dropped);
+            let Some(deadline) = next_expiry else {
+                break;
+            };
+            sleep_until(deadline).await;
+        }
     });
 }
 
+pub(super) fn offer(peer: PeerKey, session: client::Handle<PinnedHost>) {
+    if session.is_closed() {
+        return;
+    }
+    let now = Instant::now();
+    let expires = now + LIST_HANDOFF;
+    let (dropped, start_reaper) = {
+        let mut pool = LISTED.lock().unwrap();
+        let mut dropped = prune_locked(&mut pool.entries, now);
+        pool.entries.push(ListedSession {
+            peer,
+            expires,
+            session,
+        });
+        while pool.entries.len() > MAX_IDLE_SESSIONS {
+            let oldest = pool.entries.remove(0);
+            if !oldest.session.is_closed() {
+                dropped.push(oldest.session);
+            }
+        }
+        let start = !pool.reaper_running;
+        if start {
+            pool.reaper_running = true;
+        }
+        (dropped, start)
+    };
+    disconnect_soon(dropped);
+    if start_reaper {
+        ensure_reaper();
+    }
+}
+
 fn take(peer: &PeerKey) -> Option<client::Handle<PinnedHost>> {
-    let mut entry = LISTED.lock().unwrap();
-    entry.take_if(|entry| entry.expires <= Instant::now() || entry.session.is_closed());
-    entry
-        .take_if(|entry| &entry.peer == peer)
-        .map(|entry| entry.session)
+    let now = Instant::now();
+    let (found, dropped) = {
+        let mut pool = LISTED.lock().unwrap();
+        let dropped = prune_locked(&mut pool.entries, now);
+        // Prefer the newest idle handle for this peer (LIFO).
+        let found = pool
+            .entries
+            .iter()
+            .rposition(|entry| &entry.peer == peer)
+            .map(|idx| pool.entries.remove(idx).session);
+        (found, dropped)
+    };
+    disconnect_soon(dropped);
+    found
 }
 
 pub(super) type SessionChannel = (client::Handle<PinnedHost>, Channel<client::Msg>);

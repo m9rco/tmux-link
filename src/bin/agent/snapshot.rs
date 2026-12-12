@@ -342,9 +342,23 @@ pub(super) fn clean_for_advisor(text: &str) -> Option<String> {
 // and replace SGR 8 cells with spaces before taking either excerpt.
 pub(super) fn plain_text(styled: &str) -> Result<String> {
     let mut chars = styled.chars();
-    let mut plain = String::new();
+    let mut plain = String::with_capacity(styled.len().min(2 * 1024 * 1024));
     let mut concealed = false;
-    while let Some(ch) = chars.next() {
+    loop {
+        if !concealed {
+            let rest = chars.as_str();
+            let run = rest
+                .bytes()
+                .take_while(|&b| b == b'\n' || b == b'\t' || (0x20..0x7f).contains(&b))
+                .count();
+            if run > 0 {
+                plain.push_str(&rest[..run]);
+                chars = rest[run..].chars();
+            }
+        }
+        let Some(ch) = chars.next() else {
+            break;
+        };
         if ch != '\x1b' {
             if ch == '\n' || ch == '\t' || !ch.is_control() {
                 plain.push(if concealed && ch != '\n' { ' ' } else { ch });
@@ -428,6 +442,13 @@ mod tests {
     fn terminal_styles_and_utf8_caps_do_not_disclose_hidden_cells() {
         let styled = "\x1b[8mhidden\x1b[38;2;0;28;8mstill\x1b[48;5;0msecret\x1b[28m选\x1b]8;;https://hidden\x1b\\择\x1b]8;;\x1b\\";
         assert_eq!(plain_text(styled).unwrap(), "                 选择");
+        assert_eq!(
+            plain_text(
+                "hello\tworld\r\n\x7f\u{0085}\x1b[32mok\x1b[0m中文\x1b[8m\tsecret\nnext\x1b[28m!"
+            )
+            .unwrap(),
+            "hello\tworld\nok中文       \n    !"
+        );
         let huge = "🙂".repeat(5000);
         let (text, truncated) = tail(&[&huge, "last"], 40, 6000);
         assert!(truncated);

@@ -7,6 +7,10 @@ use std::{
     fs::{self, File, OpenOptions},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tmux_link::pairing::{self, HostInfo, Reply, Request};
@@ -27,11 +31,26 @@ struct Record {
     phone_key: Option<String>,
 }
 
+struct StandbyTunnel {
+    stream: DuplexStream,
+    alive: Arc<AtomicBool>,
+}
+
+impl StandbyTunnel {
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+}
+
 pub struct Broker {
     directory: PathBuf,
     records: Mutex<Vec<Record>>,
-    tunnels: Mutex<HashMap<String, VecDeque<DuplexStream>>>,
+    tunnels: Mutex<HashMap<String, VecDeque<StandbyTunnel>>>,
     _lock: File,
+}
+
+fn prune_dead(queue: &mut VecDeque<StandbyTunnel>) {
+    queue.retain(StandbyTunnel::is_alive);
 }
 
 impl Broker {
@@ -106,12 +125,20 @@ impl Broker {
                             .any(|r| r.id == id && r.device.as_deref() == Some(device)),
                     "device is not authorized for this host"
                 );
-                let ready = self
-                    .tunnels
-                    .lock()
-                    .await
-                    .get(&id)
-                    .is_some_and(|q| !q.is_empty());
+                let ready = {
+                    let mut tunnels = self.tunnels.lock().await;
+                    if let Some(queue) = tunnels.get_mut(&id) {
+                        prune_dead(queue);
+                        if queue.is_empty() {
+                            tunnels.remove(&id);
+                            false
+                        } else {
+                            true
+                        }
+                    } else {
+                        false
+                    }
+                };
                 Ok(Reply {
                     id,
                     approved: true,
@@ -232,27 +259,42 @@ impl Broker {
         }
     }
 
-    pub async fn handle(&self, path: &str, device: &str, mut stream: DuplexStream) -> Result<()> {
+    pub async fn handle(
+        &self,
+        path: &str,
+        device: &str,
+        mut stream: DuplexStream,
+        alive: Arc<AtomicBool>,
+    ) -> Result<()> {
         if let Some(id) = path.strip_prefix("/tmux-link/session/") {
             let allowed =
                 self.records.lock().await.iter().any(|r| {
                     r.id == id && r.device.as_deref() == Some(device) && !device.is_empty()
                 });
             ensure!(allowed, "device is not authorized for this host");
-            // A stale standby socket must never delay all the other healthy sockets.
+            // Prefer the newest live standby tunnel first so stale half-open
+            // sockets never add multi-second stalls ahead of a fresh worker.
             for _ in 0..4 {
-                let agent = self
-                    .tunnels
-                    .lock()
-                    .await
-                    .get_mut(id)
-                    .and_then(VecDeque::pop_front);
+                let agent = {
+                    let mut tunnels = self.tunnels.lock().await;
+                    let mut remove = false;
+                    let popped = tunnels.get_mut(id).and_then(|queue| {
+                        prune_dead(queue);
+                        let item = queue.pop_back();
+                        remove = queue.is_empty();
+                        item
+                    });
+                    if remove {
+                        tunnels.remove(id);
+                    }
+                    popped
+                };
                 let Some(mut agent) = agent else {
                     anyhow::bail!("host offline; reconnect after the host is online");
                 };
                 let started = timeout(Duration::from_secs(3), async {
                     pairing::write(
-                        &mut agent,
+                        &mut agent.stream,
                         &Reply {
                             id: id.to_owned(),
                             ready: true,
@@ -260,7 +302,7 @@ impl Broker {
                         },
                     )
                     .await?;
-                    let reply: Reply = pairing::read(&mut agent).await?;
+                    let reply: Reply = pairing::read(&mut agent.stream).await?;
                     ensure!(
                         reply.ready && reply.error.is_none(),
                         "local SSH is unavailable"
@@ -269,7 +311,7 @@ impl Broker {
                 })
                 .await;
                 if matches!(started, Ok(Ok(()))) {
-                    copy_bidirectional(&mut stream, &mut agent).await?;
+                    copy_bidirectional(&mut stream, &mut agent.stream).await?;
                     return Ok(());
                 }
             }
@@ -294,10 +336,11 @@ impl Broker {
             .await?;
             let mut tunnels = self.tunnels.lock().await;
             let queue = tunnels.entry(record.id).or_default();
+            prune_dead(queue);
             if queue.len() >= 4 {
                 queue.pop_front();
             }
-            queue.push_back(stream);
+            queue.push_back(StandbyTunnel { stream, alive });
             return Ok(());
         }
         let reply = self

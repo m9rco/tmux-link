@@ -178,8 +178,14 @@ function guardPaneRedraw(screen) {
   const rows = screen.querySelector('.xterm-rows');
   let top = 0, bottom = term.rows;
   let cover, timer, heldTop, heldBottom, minimumRows;
-  const populated = () => Array.from(rows.children).slice(heldTop, heldBottom)
-    .reduce((count, row) => count + (row.textContent.trim() ? 1 : 0), 0);
+  const populated = () => {
+    let count = 0;
+    const end = Math.min(heldBottom, rows.children.length);
+    for (let i = heldTop; i < end; i++) {
+      if (rows.children[i].textContent.trim()) count++;
+    }
+    return count;
+  };
   function uncover() {
     cover?.remove();
     cover = null;
@@ -261,9 +267,17 @@ const ready = document.fonts.load('14px "Terminal Symbols"', '\ue0b0')
 // Transport frames may split a UTF-8 scalar. Only give xterm complete scalars
 // so its grapheme state survives the boundary between an emoji and its ZWJ.
 const decoder = new TextDecoder('utf-8', {ignoreBOM: true});
+let terminalReady = false;
+ready.then(() => { terminalReady = true; });
+function decodeBase64(encoded) {
+  if (typeof Uint8Array.fromBase64 === 'function') return Uint8Array.fromBase64(encoded);
+  const raw = atob(encoded);
+  const bytes = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+  return bytes;
+}
 window.display = async encoded => {
-  await ready;
-  const bytes = Uint8Array.from(atob(encoded), char => char.charCodeAt(0));
-  const text = decoder.decode(bytes, {stream: true});
+  if (!terminalReady) await ready;
+  const text = decoder.decode(decodeBase64(encoded), {stream: true});
   if (text.length) await new Promise(done => term.write(text, done));
 };

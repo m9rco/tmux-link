@@ -84,6 +84,99 @@ private final class TerminalViewport: UIView {
   }
 }
 
+// Coalesce burst terminal output while WebKit is busy rendering, keeping
+// idle keystroke echo at zero extra delay and preserving bounded backpressure.
+final class TerminalDisplayPump: @unchecked Sendable {
+  let maxBufferedBytes: Int
+  private let condition = NSCondition()
+  private var pending = Data()
+  private var inFlight = false
+  private var paused = false
+  private var cancelled = false
+
+  init(maxBufferedBytes: Int = 65_536) {
+    self.maxBufferedBytes = maxBufferedBytes
+  }
+
+  func enqueue(_ payload: Data) -> Data? {
+    guard !payload.isEmpty else { return nil }
+    condition.lock()
+    defer { condition.unlock() }
+    while !cancelled && !pending.isEmpty && (paused || pending.count + payload.count > maxBufferedBytes) {
+      condition.wait()
+    }
+    guard !cancelled else { return nil }
+    if !inFlight && !paused && pending.isEmpty {
+      inFlight = true
+      return payload
+    }
+    pending.append(payload)
+    return nil
+  }
+
+  func completeInFlight() -> Data? {
+    condition.lock()
+    defer { condition.unlock() }
+    inFlight = false
+    guard !cancelled else {
+      pending.removeAll(keepingCapacity: false)
+      condition.broadcast()
+      return nil
+    }
+    if paused || pending.isEmpty {
+      condition.broadcast()
+      return nil
+    }
+    let next = pending
+    pending = Data()
+    inFlight = true
+    condition.broadcast()
+    return next
+  }
+
+  func setPaused(_ value: Bool) -> Data? {
+    condition.lock()
+    defer { condition.unlock() }
+    paused = value
+    if paused {
+      condition.broadcast()
+      return nil
+    }
+    guard !cancelled, !inFlight, !pending.isEmpty else {
+      condition.broadcast()
+      return nil
+    }
+    let next = pending
+    pending = Data()
+    inFlight = true
+    condition.broadcast()
+    return next
+  }
+
+  var hasPendingOrInFlight: Bool {
+    condition.lock()
+    defer { condition.unlock() }
+    return inFlight || !pending.isEmpty
+  }
+
+  func waitUntilDrained() {
+    condition.lock()
+    while !cancelled && !paused && (inFlight || !pending.isEmpty) {
+      condition.wait()
+    }
+    condition.unlock()
+  }
+
+  func cancel() {
+    condition.lock()
+    cancelled = true
+    inFlight = false
+    pending.removeAll(keepingCapacity: false)
+    condition.broadcast()
+    condition.unlock()
+  }
+}
+
 final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelegate, UIGestureRecognizerDelegate, UIEditMenuInteractionDelegate {
   static let surface = UIColor(red: 10 / 255, green: 20 / 255, blue: 26 / 255, alpha: 1)
   let client: ClientProfile
@@ -110,17 +203,13 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
   private var verifyingConnection = false
   private var previouslyConnected = false
   private var connectedAt: Date?
-  // The worker holds at most one frame while WebKit is suspended. Socket
-  // backpressure keeps further output on the transport until the view resumes.
-  private final class DisplayFrame {
-    let bytes: Data
-    let delivered = DispatchSemaphore(value: 0)
-    var submitted = false
-    init(_ bytes: Data) { self.bytes = bytes }
-  }
-  private var displayFrame: DisplayFrame?
+  private var displayPump: TerminalDisplayPump?
+  private var deferredDisplay: (pump: TerminalDisplayPump, encoded: String)?
+  private let displayEncoder = DispatchQueue(label: "dev.tmuxlink.terminal-display", qos: .userInitiated)
   private var displayDeadline: Timer?
   private var displayStartedAt = Date()
+  private let selectionFeedback = UISelectionFeedbackGenerator()
+  private let linkImpactFeedback = UIImpactFeedbackGenerator(style: .light)
   private var attachedClientPID: UInt32?
   private var drawerOpen = false
   private var agentIdentity: String?
@@ -387,16 +476,18 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
     guard ready, !verifyingConnection, !backgrounded else { return }
     let frames = Self.quickInputFrames(phrase)
     guard let text = frames.first else { return }
+    let attempt = generation
     sendTerminalKey(text)
     if frames.count > 1 {
       // Give tmux longer than assume-paste-time (1 ms by default, often raised)
       // to flush the phrase before Return arrives as its own keystroke.
       Task { @MainActor [weak self] in
         try? await Task.sleep(nanoseconds: 100_000_000)
-        self?.sendTerminalKey(TerminalKey.enter.rawValue)
+        guard let self, self.isCurrent(attempt) else { return }
+        self.sendTerminalKey(TerminalKey.enter.rawValue)
       }
     }
-    UISelectionFeedbackGenerator().selectionChanged()
+    selectionFeedback.selectionChanged()
   }
 
   private func setKeyboardVisible(_ visible: Bool) {
@@ -691,6 +782,7 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
     }
     displayDeadline?.invalidate()
     displayDeadline = nil
+    _ = displayPump?.setPaused(true)
     pendingReply?.cancel()
     updateAgentMonitoring()
     // Flush any coalesced reading with its original deadline before suspension.
@@ -708,7 +800,7 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
       loadTerminalPage()
     }
     displayStartedAt = Date()
-    displayIfVisible()
+    resumeDisplay()
     if recoveryEnabled && ready { checkResumedConnection() }
     updateAgentMonitoring()
     refreshStatus(immediately: true)
@@ -811,7 +903,7 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
       UIApplication.shared.open(url, options: [:])
       return
     }
-    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    linkImpactFeedback.impactOccurred()
     let browser = SFSafariViewController(url: url)
     browser.overrideUserInterfaceStyle = .dark
     browser.preferredControlTintColor = UIColor(red: 0.47, green: 0.91, blue: 0.79, alpha: 1)
@@ -849,6 +941,8 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
     }
     let hasIdentity = connection.identity != nil
     let trackAgent = session?.agentContextVersion == 1 && target >= 0
+    let pump = TerminalDisplayPump()
+    displayPump = pump
     let result = Task.detached(priority: .userInitiated) { [target] in
       connection.run(worker, target: target, fitInitialGrid: true, contextPID: trackAgent ? 0 : nil)
     }
@@ -886,21 +980,17 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
               updateAgentMonitoring()
             }
           } else if kind == 0 {
-            let frame = DisplayFrame(payload)
-            DispatchQueue.main.async { [weak self] in
-              guard let self, isCurrent(attempt) else {
-                frame.delivered.signal()
-                return
+            if let batch = pump.enqueue(payload) {
+              let encoded = batch.base64EncodedString()
+              DispatchQueue.main.async { [weak self] in
+                self?.submitEncodedDisplay(encoded, for: pump, attempt: attempt)
               }
-              displayFrame = frame
-              displayStartedAt = Date()
-              displayIfVisible()
             }
-            frame.delivered.wait()
           } else {
             throw RelayError("终端数据格式错误")
           }
         }
+        pump.waitUntilDrained()
         Task { @MainActor [weak self] in
           let error = await result.value
           guard let self, isCurrent(attempt) else { return }
@@ -915,24 +1005,55 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
     }
   }
 
-  private func displayIfVisible() {
-    guard !backgrounded, let frame = displayFrame else { return }
+  private func resumeDisplay() {
+    guard !backgrounded, let pump = displayPump else { return }
+    let next = pump.setPaused(false)
+    if let deferred = deferredDisplay {
+      deferredDisplay = nil
+      submitEncodedDisplay(deferred.encoded, for: deferred.pump, attempt: generation)
+      return
+    }
+    if let next {
+      dispatchDisplayBatch(next, for: pump, attempt: generation)
+    } else if pump.hasPendingOrInFlight {
+      watchDisplay()
+    }
+  }
+
+  private func dispatchDisplayBatch(_ batch: Data, for pump: TerminalDisplayPump, attempt: Int) {
+    if batch.count < 4096 {
+      submitEncodedDisplay(batch.base64EncodedString(), for: pump, attempt: attempt)
+      return
+    }
+    displayEncoder.async { [weak self] in
+      let encoded = batch.base64EncodedString()
+      DispatchQueue.main.async { [weak self] in
+        self?.submitEncodedDisplay(encoded, for: pump, attempt: attempt)
+      }
+    }
+  }
+
+  private func submitEncodedDisplay(_ encoded: String, for pump: TerminalDisplayPump, attempt: Int) {
+    guard isCurrent(attempt), displayPump === pump else { return }
+    if backgrounded {
+      deferredDisplay = (pump, encoded)
+      return
+    }
+    displayStartedAt = Date()
     watchDisplay()
-    guard !frame.submitted else { return }
-    frame.submitted = true
-    web.callAsyncJavaScript("await window.display(bytes)", arguments: ["bytes": frame.bytes.base64EncodedString()],
+    web.callAsyncJavaScript("await window.display(bytes)", arguments: ["bytes": encoded],
                             in: nil, in: .page) { [weak self] result in
-      guard let self, displayFrame === frame else { return }
+      guard let self, self.isCurrent(attempt), self.displayPump === pump else { return }
       if case .failure = result {
-        finish("终端画面未能恢复")
-      } else {
-        releaseDisplayFrame()
+        self.finish("终端画面未能恢复")
+      } else if let next = pump.completeInFlight() {
+        self.dispatchDisplayBatch(next, for: pump, attempt: attempt)
       }
     }
   }
 
   private func watchDisplay() {
-    guard !backgrounded, displayFrame != nil, displayDeadline == nil else { return }
+    guard !backgrounded, (displayPump?.hasPendingOrInFlight == true || deferredDisplay != nil), displayDeadline == nil else { return }
     let remaining = displayStartedAt.addingTimeInterval(30).timeIntervalSinceNow
     guard remaining > 0 else { finish("终端显示超时"); return }
     // Recheck the age of whichever frame is outstanding. A continuous stream
@@ -943,17 +1064,18 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
     }
   }
 
-  private func releaseDisplayFrame() {
-    displayFrame?.delivered.signal()
-    displayFrame = nil
-  }
-
   nonisolated static func readFrame(from stream: FileHandle) throws -> (UInt8, Data)? {
     func bytes(_ count: Int, allowEOF: Bool = false) throws -> Data? {
-      var data = Data()
+      if count == 0 { return Data() }
+      guard let first = try stream.read(upToCount: count), !first.isEmpty else {
+        if allowEOF { return nil }
+        throw RelayError("终端数据提前结束")
+      }
+      if first.count == count { return first }
+      var data = Data(capacity: count)
+      data.append(first)
       while data.count < count {
         guard let next = try stream.read(upToCount: count - data.count), !next.isEmpty else {
-          if allowEOF && data.isEmpty { return nil }
           throw RelayError("终端数据提前结束")
         }
         data.append(next)
@@ -1081,9 +1203,10 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
 
   private func send(_ kind: UInt8, _ bytes: Data) {
     guard fd >= 0 else { return }
-    var frame = Data([kind])
-    var size = UInt32(bytes.count).bigEndian
-    frame.append(Data(bytes: &size, count: 4))
+    var frame = Data(capacity: 5 + bytes.count)
+    frame.append(kind)
+    let size = UInt32(bytes.count).bigEndian
+    withUnsafeBytes(of: size) { frame.append(contentsOf: $0) }
     frame.append(bytes)
     guard pendingBytes + frame.count <= Self.inputLimit else {
       finish("输入过多，请重新连接")
@@ -1232,7 +1355,9 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
     pendingBytes = 0
     displayDeadline?.invalidate()
     displayDeadline = nil
-    releaseDisplayFrame()
+    displayPump?.cancel()
+    displayPump = nil
+    deferredDisplay = nil
     pendingReply?.cancel()
     attachedClientPID = nil
     updateAgentMonitoring()
@@ -1246,7 +1371,7 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
   private func press(_ key: String) {
     guard ready else { return }
     sendTerminalKey(key)
-    UISelectionFeedbackGenerator().selectionChanged()
+    selectionFeedback.selectionChanged()
   }
 
   private func sendTerminalKey(_ key: String) {

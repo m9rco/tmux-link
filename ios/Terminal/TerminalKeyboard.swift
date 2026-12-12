@@ -27,8 +27,15 @@ enum TerminalKey: String, CaseIterable {
 // cannot reliably composite a child WKWebView.
 final class TerminalWebView: WKWebView {
   let shortcutBar = TerminalKeyboardBar()
-  let typingKeyboard = TerminalTypingKeyboard()
+  let typingKeyboard: TerminalTypingKeyboard
   override var inputAccessoryView: UIView? { nil }
+
+  override init(frame: CGRect, configuration: WKWebViewConfiguration) {
+    typingKeyboard = TerminalTypingKeyboard(dataStore: configuration.websiteDataStore)
+    super.init(frame: frame, configuration: configuration)
+  }
+
+  required init?(coder: NSCoder) { fatalError() }
 }
 
 private final class KeyboardSurface: WKWebView {
@@ -108,9 +115,9 @@ final class TerminalTypingKeyboard: UIView, WKNavigationDelegate {
     set { agentButton.onInsert = newValue }
   }
 
-  init() {
+  init(dataStore: WKWebsiteDataStore = .nonPersistent()) {
     let config = WKWebViewConfiguration()
-    config.websiteDataStore = .nonPersistent()
+    config.websiteDataStore = dataStore
     config.userContentController.add(bridge, name: "typingKeyboard")
     surface = KeyboardSurface(frame: .zero, configuration: config)
     super.init(frame: .zero)

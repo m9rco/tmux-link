@@ -186,6 +186,8 @@ struct Workspace: View {
       if $0 { managed.setActive(UIApplication.shared.isProtectedDataAvailable) } else { managed.leaveForeground() }
     }
     .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)) { _ in
+      RelayIdentity.clearCache()
+      Identity.clearCache()
       managed.setActive(false)
     }
     .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
@@ -564,7 +566,7 @@ private struct Sessions: View {
   private var observing: Bool {
     onScreen && workspaceAvailable && !showingAdvisor && managedSession == nil && pendingSelection == nil && advisorDestination == nil
   }
-  private var polling: Bool { observing && directory.activityPollInterval != nil }
+  private var polling: Bool { observing && directory.failure == nil && directory.activityPollInterval != nil }
   private var retrying: Bool { observing && directory.failure != nil }
 
   private var advisorNotice: String? {

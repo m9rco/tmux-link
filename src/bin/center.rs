@@ -111,9 +111,9 @@ async fn main() -> Result<()> {
                     Some(config),
                 );
                 if let Ok(Ok(ws)) = timeout(Duration::from_secs(10), upgrade).await {
-                    let mut stream = tmux_link::websocket::byte_stream(ws);
+                    let (mut stream, alive) = tmux_link::websocket::byte_stream_monitored(ws);
                     if let (Some(broker), Some(path)) = (pairing, paired_path) {
-                        let _ = broker.handle(&path, &device, stream).await;
+                        let _ = broker.handle(&path, &device, stream, alive).await;
                     } else if let Some(path) = path
                         && let Ok(Ok(mut agent)) =
                             timeout(Duration::from_secs(5), UnixStream::connect(path)).await

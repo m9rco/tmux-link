@@ -11,12 +11,13 @@ use russh::{
 };
 use std::{
     ffi::{CStr, CString, c_char},
+    io::IoSlice,
     os::fd::FromRawFd,
     sync::Arc,
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
     time::timeout,
 };
@@ -108,9 +109,43 @@ struct Output {
 
 impl Output {
     async fn frame(&mut self, kind: u8, bytes: &[u8]) -> Result<()> {
-        self.writer.write_u8(kind).await?;
-        self.writer.write_u32(bytes.len().try_into()?).await?;
-        self.writer.write_all(bytes).await?;
+        let len: u32 = bytes.len().try_into()?;
+        let mut header = [0u8; 5];
+        header[0] = kind;
+        header[1..].copy_from_slice(&len.to_be_bytes());
+        // Coalesce the 5-byte frame header and payload into a single socket write
+        // so Swift never wakes up multiple times for one terminal chunk.
+        if bytes.len() <= 4096 {
+            let mut packet = [0u8; 5 + 4096];
+            packet[..5].copy_from_slice(&header);
+            packet[5..5 + bytes.len()].copy_from_slice(bytes);
+            self.writer.write_all(&packet[..5 + bytes.len()]).await?;
+            return Ok(());
+        }
+        let mut h_off = 0;
+        let mut b_off = 0;
+        while h_off < header.len() || b_off < bytes.len() {
+            let written = if h_off < header.len() {
+                self.writer
+                    .write_vectored(&[
+                        IoSlice::new(&header[h_off..]),
+                        IoSlice::new(&bytes[b_off..]),
+                    ])
+                    .await?
+            } else {
+                self.writer.write(&bytes[b_off..]).await?
+            };
+            if written == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write terminal frame",
+                )
+                .into());
+            }
+            let h_take = written.min(header.len() - h_off);
+            h_off += h_take;
+            b_off += written - h_take;
+        }
         Ok(())
     }
 
@@ -320,7 +355,8 @@ async fn run(
     tracked: bool,
 ) -> Result<()> {
     output.stage("attaching").await?;
-    let (mut applied_grid, mut read) = initial_pty_grid(read, fit_initial_grid).await?;
+    let (mut applied_grid, read) = initial_pty_grid(read, fit_initial_grid).await?;
+    let mut read = BufReader::with_capacity(8192, read);
     let channel = timeout(Duration::from_secs(20), async {
         channel
             .request_pty(
@@ -838,23 +874,42 @@ unsafe fn open_inner(
                 }
                 let key = (!matches!(target, Target::Terminal(None)))
                     .then(|| handoff::PeerKey::from(&peer));
-                let connection = handoff::open_channel(&peer, key.as_ref(), &mut output).await?;
+                if matches!(target, Target::Terminal(_) | Target::TrackedTerminal(_)) {
+                    let connection =
+                        handoff::open_channel(&peer, key.as_ref(), &mut output).await?;
+                    return match target {
+                        Target::Terminal(id) => {
+                            run(connection, read, output, id, peer, fit_initial_grid, false).await
+                        }
+                        Target::TrackedTerminal(id) => {
+                            run(
+                                connection,
+                                read,
+                                output,
+                                Some(id as u64),
+                                peer,
+                                fit_initial_grid,
+                                true,
+                            )
+                            .await
+                        }
+                        _ => unreachable!(),
+                    };
+                }
+                // One-shot RPCs never read input from the peer socket, so EOF on
+                // that socket lets the caller cancel an in-flight SSH call immediately.
+                let mut cancel_socket = read;
+                let mut cancel_byte = [0u8; 1];
+                let cancelled = cancel_socket.read(&mut cancel_byte);
+                tokio::pin!(cancelled);
+                let connection = tokio::select! {
+                    biased;
+                    _ = &mut cancelled => bail!("request cancelled"),
+                    result = handoff::open_channel(&peer, key.as_ref(), &mut output) => result?,
+                };
                 let (command, limit) = match target {
-                    Target::Terminal(id) => {
-                        return run(connection, read, output, id, peer, fit_initial_grid, false)
-                            .await;
-                    }
-                    Target::TrackedTerminal(id) => {
-                        return run(
-                            connection,
-                            read,
-                            output,
-                            Some(id as u64),
-                            peer,
-                            fit_initial_grid,
-                            true,
-                        )
-                        .await;
+                    Target::Terminal(_) | Target::TrackedTerminal(_) | Target::Upload(_) => {
+                        unreachable!("handled before one-shot RPC path")
                     }
                     Target::AgentContext(id, pid) => {
                         (format!("tmux-link-agent-context {id} {pid}"), 4096)
@@ -866,7 +921,6 @@ unsafe fn open_inner(
                         };
                         (command, 1024 * 1024)
                     }
-                    Target::Upload(_) => unreachable!("handled before opening a channel"),
                     Target::List => (String::from("tmux-link-list"), 1024 * 1024),
                     Target::Managed(id, action) => {
                         (format!("tmux-link-managed-v1 {action} {id}"), 1024 * 1024)
@@ -878,7 +932,7 @@ unsafe fn open_inner(
                 let capture = !matches!(target, Target::List);
                 let managed = matches!(target, Target::Managed(..) | Target::Advice(..));
                 let (session, mut channel) = connection;
-                timeout(Duration::from_secs(15), async {
+                let rpc = timeout(Duration::from_secs(15), async {
                     channel.exec(true, command).await?;
                     if let Target::Advice(_, _, Some(_), Some(data)) = target {
                         channel.data(data).await?;
@@ -938,12 +992,30 @@ unsafe fn open_inner(
                         "session list unavailable; check the host agent"
                     );
                     Ok(())
-                })
-                .await??;
-                if let Some(key) = key {
-                    handoff::offer(key, session);
+                });
+                let outcome = tokio::select! {
+                    biased;
+                    _ = &mut cancelled => Err(anyhow::anyhow!("request cancelled")),
+                    result = rpc => result.map_err(anyhow::Error::from).and_then(|r| r),
+                };
+                match outcome {
+                    Ok(()) => {
+                        if let Some(key) = key {
+                            handoff::offer(key, session);
+                        }
+                        Ok(())
+                    }
+                    Err(error) => {
+                        tokio::spawn(async move {
+                            let _ = timeout(
+                                Duration::from_secs(1),
+                                session.disconnect(russh::Disconnect::ByApplication, "", "en"),
+                            )
+                            .await;
+                        });
+                        Err(error)
+                    }
                 }
-                Ok(())
             })
     })();
     result.err().map_or(std::ptr::null_mut(), |err| {
@@ -994,9 +1066,9 @@ pub unsafe extern "C" fn tl_approve_pairing(
         );
         let cert = unsafe { std::slice::from_raw_parts(cert, cert_len) };
         let key = unsafe { std::slice::from_raw_parts(key, key_len) };
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
+        handoff::RUNTIME
+            .as_ref()
+            .context("starting SSH runtime")?
             .block_on(async {
                 async fn call(
                     url: &str,
@@ -1153,6 +1225,88 @@ mod grid_tests {
         let mut replay = [0; 9];
         input.read_exact(&mut replay).await.unwrap();
         assert_eq!(replay, resize);
+    }
+
+    #[tokio::test]
+    async fn coalesced_and_vectored_output_frames_preserve_exact_wire_format() {
+        let (mut reader, writer) = UnixStream::pair().unwrap();
+        let mut output = Output {
+            writer: writer.into_split().1,
+            framed: true,
+        };
+        let small = b"hello terminal".to_vec();
+        let large: Vec<u8> = (0..20_000).map(|i| (i % 251) as u8).collect();
+        let small_copy = small.clone();
+        let large_copy = large.clone();
+        let producer = tokio::spawn(async move {
+            output.frame(1, b"ready").await.unwrap();
+            output.frame(0, &small_copy).await.unwrap();
+            output.frame(0, &large_copy).await.unwrap();
+        });
+        for (expected_kind, expected_payload) in [
+            (1u8, b"ready".as_slice()),
+            (0u8, small.as_slice()),
+            (0u8, large.as_slice()),
+        ] {
+            let mut header = [0u8; 5];
+            reader.read_exact(&mut header).await.unwrap();
+            assert_eq!(header[0], expected_kind);
+            let len = u32::from_be_bytes(header[1..].try_into().unwrap()) as usize;
+            assert_eq!(len, expected_payload.len());
+            let mut payload = vec![0u8; len];
+            reader.read_exact(&mut payload).await.unwrap();
+            assert_eq!(payload, expected_payload);
+        }
+        producer.await.unwrap();
+    }
+
+    #[test]
+    fn cancelling_stalled_list_rpc_returns_promptly_without_waiting_for_network() {
+        use std::{
+            net::{Shutdown, TcpListener},
+            os::fd::IntoRawFd,
+            os::unix::net::UnixStream as StdUnixStream,
+            time::Instant,
+        };
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _accept_guard = std::thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            std::thread::sleep(Duration::from_secs(5));
+        });
+        let (client_sock, worker_sock) = StdUnixStream::pair().unwrap();
+        let host = CString::new("127.0.0.1").unwrap();
+        let user = CString::new("fixture").unwrap();
+        let pin = CString::new("SHA256:unused").unwrap();
+        let seed = [7u8; 32];
+        let started = Instant::now();
+        let cancel = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            let _ = client_sock.shutdown(Shutdown::Both);
+        });
+        let err_ptr = unsafe {
+            tl_open_secure(
+                worker_sock.into_raw_fd(),
+                host.as_ptr(),
+                port,
+                user.as_ptr(),
+                pin.as_ptr(),
+                seed.as_ptr(),
+                -2,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+            )
+        };
+        cancel.join().unwrap();
+        assert!(!err_ptr.is_null());
+        let msg = unsafe { CStr::from_ptr(err_ptr) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { tl_free_error(err_ptr) };
+        assert_eq!(msg, "request cancelled");
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[tokio::test]

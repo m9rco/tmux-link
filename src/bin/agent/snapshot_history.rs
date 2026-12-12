@@ -12,13 +12,14 @@ pub(super) fn compact(rows: &[&str], screen: &str) -> (String, bool) {
         .filter(|token| identifier(token))
         .take(64)
         .collect();
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::with_capacity(rows.len());
     let mut seen_progress = HashSet::new();
     let mut priority = vec![0_u8; rows.len()];
     let mut anchors = Vec::new();
     let mut oldest = [None; 5];
     let mut newest = [None; 5];
     let mut recent = 0;
+    let mut lower = String::new();
     // Retain the latest copy of a redraw, using original row indices throughout.
     for (i, &row) in rows.iter().enumerate().rev() {
         let trimmed = row.trim();
@@ -29,7 +30,9 @@ pub(super) fn compact(rows: &[&str], screen: &str) -> (String, bool) {
         {
             continue;
         }
-        let lower = trimmed.to_ascii_lowercase();
+        lower.clear();
+        lower.push_str(trimmed);
+        lower.make_ascii_lowercase();
         let signal = meaning(&lower);
         let referenced = lower
             .split(token_boundary)

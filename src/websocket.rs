@@ -1,18 +1,41 @@
 use anyhow::{Result, bail};
 use futures_util::{SinkExt, StreamExt};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio_tungstenite::{
     WebSocketStream,
     tungstenite::{Message, protocol::WebSocketConfig},
 };
 
+struct ClearOnDrop(Arc<AtomicBool>);
+
+impl Drop for ClearOnDrop {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// Bounded queues apply backpressure without buffering terminal history.
 pub fn byte_stream<S>(socket: WebSocketStream<S>) -> DuplexStream
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    byte_stream_monitored(socket).0
+}
+
+/// Same as [`byte_stream`], plus an atomic flag cleared as soon as the WebSocket pump exits.
+pub fn byte_stream_monitored<S>(socket: WebSocketStream<S>) -> (DuplexStream, Arc<AtomicBool>)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let (client, pump) = tokio::io::duplex(65536);
+    let alive = Arc::new(AtomicBool::new(true));
+    let guard = ClearOnDrop(Arc::clone(&alive));
     tokio::spawn(async move {
+        let _guard = guard;
         let (mut tx, mut rx) = socket.split();
         let (mut input, mut output) = tokio::io::split(pump);
         let upload = async {
@@ -54,7 +77,7 @@ where
             _ = download => {},
         }
     });
-    client
+    (client, alive)
 }
 
 fn frame_limits() -> WebSocketConfig {
@@ -72,9 +95,20 @@ pub async fn connect(url: &str) -> Result<DuplexStream> {
 }
 
 #[cfg(feature = "tls")]
+static CRYPTO_PROVIDER: std::sync::LazyLock<Arc<rustls::crypto::CryptoProvider>> =
+    std::sync::LazyLock::new(|| Arc::new(rustls::crypto::ring::default_provider()));
+
+#[cfg(feature = "tls")]
+static WEBPKI_ROOTS: std::sync::LazyLock<Arc<rustls::RootCertStore>> =
+    std::sync::LazyLock::new(|| {
+        Arc::new(rustls::RootCertStore::from_iter(
+            webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+        ))
+    });
+
+#[cfg(feature = "tls")]
 pub async fn connect_mtls(url: &str, cert_der: &[u8], key_pkcs8: &[u8]) -> Result<DuplexStream> {
-    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    connect_mtls_with_roots(url, cert_der, key_pkcs8, roots).await
+    connect_mtls_with_roots(url, cert_der, key_pkcs8, Arc::clone(&WEBPKI_ROOTS)).await
 }
 
 // A configured identity must guard this connection even when the gateway is
@@ -110,21 +144,18 @@ async fn connect_mtls_with_roots(
     url: &str,
     cert_der: &[u8],
     key_pkcs8: &[u8],
-    roots: rustls::RootCertStore,
+    roots: Arc<rustls::RootCertStore>,
 ) -> Result<DuplexStream> {
     use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
-    use std::sync::Arc;
 
     anyhow::ensure!(url.starts_with("wss://"), "device certificate requires WSS");
-    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()?
-    .with_root_certificates(roots)
-    .with_client_auth_cert(
-        vec![CertificateDer::from(cert_der.to_owned())],
-        PrivatePkcs8KeyDer::from(key_pkcs8.to_owned()).into(),
-    )?;
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::clone(&CRYPTO_PROVIDER))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_client_auth_cert(
+            vec![CertificateDer::from(cert_der.to_owned())],
+            PrivatePkcs8KeyDer::from(key_pkcs8.to_owned()).into(),
+        )?;
     let resolver = Arc::new(RequiredClientCert {
         identity: config.client_auth_cert_resolver.clone(),
         selected: false.into(),
@@ -213,9 +244,10 @@ mod tests {
         let cert = params.signed_by(&key, &issuer)?;
         let stranger = params.self_signed(&key)?;
         let pkcs8 = key.serialize_der();
+        let roots = Arc::new(roots);
         let connector = tokio_tungstenite::Connector::Rustls(Arc::new(
             ClientConfig::builder()
-                .with_root_certificates(roots.clone())
+                .with_root_certificates(Arc::clone(&roots))
                 .with_no_client_auth(),
         ));
         assert!(
@@ -224,7 +256,7 @@ mod tests {
                 .is_err()
         );
         assert!(
-            connect_mtls_with_roots(&url, stranger.der(), &pkcs8, roots.clone())
+            connect_mtls_with_roots(&url, stranger.der(), &pkcs8, Arc::clone(&roots))
                 .await
                 .is_err()
         );
@@ -235,7 +267,7 @@ mod tests {
                 .is_err()
         );
         let mut authenticated =
-            connect_mtls_with_roots(&url, cert.der(), &pkcs8, roots.clone()).await?;
+            connect_mtls_with_roots(&url, cert.der(), &pkcs8, Arc::clone(&roots)).await?;
         let mut data = [0; 13];
         authenticated.read_exact(&mut data).await?;
         assert_eq!(&data, b"authenticated");

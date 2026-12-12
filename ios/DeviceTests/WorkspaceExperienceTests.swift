@@ -214,4 +214,34 @@ final class WorkspaceExperienceTests: XCTestCase {
     root.setStatusBarHidden(false)
     XCTAssertFalse(root.prefersStatusBarHidden)
   }
+
+  func testDisplayPumpCoalescesBurstsPreservesBackpressureAndResumes() {
+    let pump = TerminalDisplayPump(maxBufferedBytes: 16)
+    // Idle path delivers immediately with zero coalescing delay.
+    XCTAssertEqual(pump.enqueue(Data("first".utf8)), Data("first".utf8))
+    // Consecutive bursts arriving while WebKit is busy coalesce into one batch.
+    XCTAssertNil(pump.enqueue(Data("abc".utf8)))
+    XCTAssertNil(pump.enqueue(Data("def".utf8)))
+    XCTAssertEqual(pump.completeInFlight(), Data("abcdef".utf8))
+    XCTAssertNil(pump.completeInFlight())
+
+    // Pausing holds incoming data until resumed without dropping bytes.
+    XCTAssertNil(pump.setPaused(true))
+    XCTAssertNil(pump.enqueue(Data("held".utf8)))
+    XCTAssertEqual(pump.setPaused(false), Data("held".utf8))
+    XCTAssertNil(pump.completeInFlight())
+
+    // Exceeding maxBufferedBytes blocks producer until completeInFlight drains.
+    XCTAssertEqual(pump.enqueue(Data("0123456789".utf8)), Data("0123456789".utf8))
+    XCTAssertNil(pump.enqueue(Data("abcdefghij".utf8))) // 10 bytes buffered
+    let blocked = expectation(description: "overflow chunk unblocked after drain")
+    DispatchQueue.global().async {
+      _ = pump.enqueue(Data("0123456789".utf8)) // 10 + 10 > 16 -> waits
+      blocked.fulfill()
+    }
+    XCTAssertEqual(pump.completeInFlight(), Data("abcdefghij".utf8))
+    wait(for: [blocked], timeout: 2)
+    XCTAssertEqual(pump.completeInFlight(), Data("0123456789".utf8))
+    pump.cancel()
+  }
 }

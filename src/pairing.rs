@@ -3,7 +3,10 @@ use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    fmt::Write as _,
+    time::{SystemTime, UNIX_EPOCH},
+};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const MAX_CONTROL: usize = 8192;
@@ -86,10 +89,18 @@ pub fn now() -> u64 {
         .as_secs()
 }
 
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
 pub fn secret() -> Result<String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|err| anyhow::anyhow!("{err}"))?;
-    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    Ok(hex_lower(&bytes))
 }
 
 pub fn valid_secret(text: &str) -> bool {
@@ -100,10 +111,7 @@ pub fn valid_secret(text: &str) -> bool {
 }
 
 pub fn hash(text: &str) -> String {
-    Sha256::digest(text.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    hex_lower(&Sha256::digest(text.as_bytes()))
 }
 
 pub fn public_key(text: &str) -> Result<String> {
@@ -129,10 +137,13 @@ pub async fn read<T: DeserializeOwned>(stream: &mut (impl AsyncRead + Unpin)) ->
 }
 
 pub async fn write<T: Serialize>(stream: &mut (impl AsyncWrite + Unpin), value: &T) -> Result<()> {
-    let bytes = serde_json::to_vec(value)?;
-    ensure!(bytes.len() <= MAX_CONTROL, "control message too large");
-    stream.write_u32(bytes.len() as u32).await?;
-    stream.write_all(&bytes).await?;
+    // Emit header + payload in one write so DuplexStream/WebSocket sends a single binary frame.
+    let mut frame = vec![0u8; 4];
+    serde_json::to_writer(&mut frame, value)?;
+    let payload_len = frame.len() - 4;
+    ensure!(payload_len <= MAX_CONTROL, "control message too large");
+    frame[..4].copy_from_slice(&(payload_len as u32).to_be_bytes());
+    stream.write_all(&frame).await?;
     stream.flush().await?;
     Ok(())
 }

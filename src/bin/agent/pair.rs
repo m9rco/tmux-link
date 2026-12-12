@@ -45,6 +45,7 @@ impl State {
 
 fn runtime() -> Result<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
         .enable_all()
         .build()?)
 }
@@ -378,6 +379,15 @@ fn install_service(home: &Path, id: &str, state: &Path) -> Result<()> {
     Ok(())
 }
 
+const STANDBY_WORKERS: usize = 4;
+const MAX_ACTIVE_SESSIONS: usize = 32;
+const MIN_RECONNECT_BACKOFF_MS: u64 = 1_000;
+const MAX_RECONNECT_BACKOFF_MS: u64 = 30_000;
+
+fn reconnect_jitter_ms() -> u64 {
+    getrandom::u64().map_or(0, |n| n % 500)
+}
+
 pub(super) fn serve(path: &Path) -> Result<()> {
     let state: State = serde_json::from_slice(&fs::read(path)?)?;
     ensure!(state.phone_key.is_some(), "host is not yet paired");
@@ -393,15 +403,38 @@ pub(super) fn serve(path: &Path) -> Result<()> {
     runtime()?.block_on(async {
         let mut tasks = tokio::task::JoinSet::new();
         let state = std::sync::Arc::new(state);
-        for _ in 0..4 {
+        let active_sessions = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_ACTIVE_SESSIONS));
+        for _ in 0..STANDBY_WORKERS {
             let state = state.clone();
+            let active_sessions = active_sessions.clone();
             tasks.spawn(async move {
+                let mut backoff_ms = MIN_RECONNECT_BACKOFF_MS;
                 loop {
-                    let result = connect_once(&state).await;
-                    if let Err(error) = result {
-                        eprintln!("Host tunnel reconnecting: {error}");
+                    let Ok(permit) = active_sessions.clone().acquire_owned().await else {
+                        break;
+                    };
+                    let started = tokio::time::Instant::now();
+                    match activate_standby(&state).await {
+                        Ok((mut stream, mut local)) => {
+                            // Hand the active SSH stream off so this worker can
+                            // immediately replenish the standby pool.
+                            backoff_ms = MIN_RECONNECT_BACKOFF_MS;
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                let _ = copy_bidirectional(&mut stream, &mut local).await;
+                            });
+                        }
+                        Err(error) => {
+                            drop(permit);
+                            if started.elapsed() >= Duration::from_secs(10) {
+                                backoff_ms = MIN_RECONNECT_BACKOFF_MS;
+                            }
+                            eprintln!("Host tunnel reconnecting: {error}");
+                            let wait_ms = backoff_ms + reconnect_jitter_ms();
+                            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                            backoff_ms = (backoff_ms * 2).min(MAX_RECONNECT_BACKOFF_MS);
+                        }
                     }
-                    tokio::time::sleep(Duration::from_secs(3)).await;
                 }
             });
         }
@@ -413,7 +446,7 @@ pub(super) fn serve(path: &Path) -> Result<()> {
     })
 }
 
-async fn connect_once(state: &State) -> Result<()> {
+async fn activate_standby(state: &State) -> Result<(tokio::io::DuplexStream, TcpStream)> {
     let mut stream = tokio::time::timeout(
         Duration::from_secs(15),
         websocket::connect(&state.url("/tmux-link/tunnel")),
@@ -436,7 +469,7 @@ async fn connect_once(state: &State) -> Result<()> {
         start.id == state.id && start.ready,
         "invalid tunnel activation"
     );
-    let mut local = tokio::time::timeout(
+    let local = tokio::time::timeout(
         Duration::from_secs(2),
         TcpStream::connect(("127.0.0.1", state.ssh_port)),
     )
@@ -451,8 +484,7 @@ async fn connect_once(state: &State) -> Result<()> {
         },
     )
     .await?;
-    copy_bidirectional(&mut stream, &mut local).await?;
-    Ok(())
+    Ok((stream, local))
 }
 
 #[cfg(test)]
