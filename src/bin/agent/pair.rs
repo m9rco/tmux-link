@@ -379,8 +379,8 @@ fn install_service(home: &Path, id: &str, state: &Path) -> Result<()> {
     Ok(())
 }
 
-const STANDBY_WORKERS: usize = 4;
-const MAX_ACTIVE_SESSIONS: usize = 32;
+const STANDBY_WORKERS: usize = 6;
+const MAX_ACTIVE_SESSIONS: usize = 64;
 const MIN_RECONNECT_BACKOFF_MS: u64 = 1_000;
 const MAX_RECONNECT_BACKOFF_MS: u64 = 30_000;
 
@@ -399,7 +399,6 @@ pub(super) fn serve(path: &Path) -> Result<()> {
         .open(path.with_extension("run.lock"))?;
     lock.try_lock_exclusive()
         .context("outbound host is already running")?;
-    super::managed::resume();
     runtime()?.block_on(async {
         let mut tasks = tokio::task::JoinSet::new();
         let state = std::sync::Arc::new(state);

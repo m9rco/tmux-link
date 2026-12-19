@@ -16,8 +16,8 @@ use std::{
 use tmux_link::pairing::{self, HostInfo, Reply, Request};
 use tokio::{
     io::{AsyncWriteExt, DuplexStream, copy_bidirectional},
-    sync::Mutex,
-    time::timeout,
+    sync::{Mutex, Notify},
+    time::{Instant, timeout, timeout_at},
 };
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -46,6 +46,7 @@ pub struct Broker {
     directory: PathBuf,
     records: Mutex<Vec<Record>>,
     tunnels: Mutex<HashMap<String, VecDeque<StandbyTunnel>>>,
+    tunnel_ready: Notify,
     _lock: File,
 }
 
@@ -81,6 +82,7 @@ impl Broker {
             directory,
             records: Mutex::new(records),
             tunnels: Mutex::new(HashMap::new()),
+            tunnel_ready: Notify::new(),
             _lock: lock,
         })
     }
@@ -274,24 +276,66 @@ impl Broker {
             ensure!(allowed, "device is not authorized for this host");
             // Prefer the newest live standby tunnel first so stale half-open
             // sockets never add multi-second stalls ahead of a fresh worker.
-            for _ in 0..4 {
-                let agent = {
-                    let mut tunnels = self.tunnels.lock().await;
-                    let mut remove = false;
-                    let popped = tunnels.get_mut(id).and_then(|queue| {
-                        prune_dead(queue);
-                        let item = queue.pop_back();
-                        remove = queue.is_empty();
-                        item
-                    });
-                    if remove {
-                        tunnels.remove(id);
+            // If all standby tunnels are momentarily in use or reconnecting,
+            // wait briefly for the host agent to replenish instead of failing
+            // immediately with a transient offline error.
+            let wait_started = Instant::now();
+            let wait_deadline = wait_started + Duration::from_millis(4500);
+            for attempt in 0..8 {
+                let agent = loop {
+                    if !alive.load(Ordering::Acquire) {
+                        eprintln!(
+                            "broker: host={} client disconnected while waiting ({}ms)",
+                            &id[..8],
+                            wait_started.elapsed().as_millis()
+                        );
+                        anyhow::bail!("client disconnected while waiting for host tunnel");
                     }
-                    popped
+                    let notified = self.tunnel_ready.notified();
+                    tokio::pin!(notified);
+                    // Register before checking tunnels so notify_waiters() cannot race ahead of us.
+                    notified.as_mut().enable();
+                    let popped = {
+                        let mut tunnels = self.tunnels.lock().await;
+                        let mut remove = false;
+                        let item = tunnels.get_mut(id).and_then(|queue| {
+                            prune_dead(queue);
+                            let entry = queue.pop_back();
+                            remove = queue.is_empty();
+                            entry
+                        });
+                        if remove {
+                            tunnels.remove(id);
+                        }
+                        item
+                    };
+                    if let Some(item) = popped {
+                        break Some(item);
+                    }
+                    let now = Instant::now();
+                    if now >= wait_deadline {
+                        break None;
+                    }
+                    let step = (now + Duration::from_millis(500)).min(wait_deadline);
+                    let _ = timeout_at(step, notified).await;
                 };
                 let Some(mut agent) = agent else {
+                    eprintln!(
+                        "broker: host={} offline after {}ms wait",
+                        &id[..8],
+                        wait_started.elapsed().as_millis()
+                    );
                     anyhow::bail!("host offline; reconnect after the host is online");
                 };
+                let waited_ms = wait_started.elapsed().as_millis();
+                if waited_ms >= 500 {
+                    eprintln!(
+                        "broker: host={} acquired standby tunnel after {}ms (attempt {})",
+                        &id[..8],
+                        waited_ms,
+                        attempt + 1
+                    );
+                }
                 let started = timeout(Duration::from_secs(3), async {
                     pairing::write(
                         &mut agent.stream,
@@ -314,7 +358,16 @@ impl Broker {
                     copy_bidirectional(&mut stream, &mut agent.stream).await?;
                     return Ok(());
                 }
+                eprintln!(
+                    "broker: host={} standby activation failed on attempt {}",
+                    &id[..8],
+                    attempt + 1
+                );
             }
+            eprintln!(
+                "broker: host={} exhausted healthy standby tunnels",
+                &id[..8]
+            );
             anyhow::bail!("no healthy host tunnel available");
         }
         let message: Request =
@@ -334,13 +387,16 @@ impl Broker {
                 },
             )
             .await?;
-            let mut tunnels = self.tunnels.lock().await;
-            let queue = tunnels.entry(record.id).or_default();
-            prune_dead(queue);
-            if queue.len() >= 4 {
-                queue.pop_front();
+            {
+                let mut tunnels = self.tunnels.lock().await;
+                let queue = tunnels.entry(record.id).or_default();
+                prune_dead(queue);
+                if queue.len() >= 8 {
+                    queue.pop_front();
+                }
+                queue.push_back(StandbyTunnel { stream, alive });
             }
-            queue.push_back(StandbyTunnel { stream, alive });
+            self.tunnel_ready.notify_waiters();
             return Ok(());
         }
         let reply = self

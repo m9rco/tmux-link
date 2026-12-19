@@ -201,6 +201,7 @@ fn retire_marker(path: &Path) -> Result<()> {
 }
 
 #[cfg(all(feature = "tls", feature = "ssh-probe"))]
+#[allow(dead_code)]
 pub(super) fn resume() {
     if retire_legacy().is_err() {
         eprintln!("无法停用旧版托管进程。");

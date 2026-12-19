@@ -12,7 +12,7 @@ use russh::{
 use std::{
     ffi::{CStr, CString, c_char},
     io::IoSlice,
-    os::fd::FromRawFd,
+    os::fd::{FromRawFd, IntoRawFd},
     sync::Arc,
     time::Duration,
 };
@@ -48,6 +48,150 @@ struct Peer<'a> {
     identity: DeviceIdentity<'a>,
 }
 
+enum WsStream {
+    Rust(tokio::io::DuplexStream),
+    Native(UnixStream),
+}
+
+impl tokio::io::AsyncRead for WsStream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Rust(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            Self::Native(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for WsStream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Rust(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            Self::Native(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Rust(s) => std::pin::Pin::new(s).poll_flush(cx),
+            Self::Native(s) => std::pin::Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Rust(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            Self::Native(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+pub type WsConnectFn = unsafe extern "C" fn(
+    url: *const c_char,
+    cert_der: *const u8,
+    cert_len: usize,
+    key_pkcs8: *const u8,
+    key_len: usize,
+    cancel_fd: i32,
+    err_buf: *mut c_char,
+    err_buf_len: usize,
+) -> i32;
+
+static WS_CONNECTOR: std::sync::RwLock<Option<WsConnectFn>> = std::sync::RwLock::new(None);
+
+/// Register an optional platform-native WebSocket connector (e.g. Apple URLSessionWebSocketTask
+/// on iOS) that returns an owned AF_UNIX stream descriptor bridged to the WebSocket.
+/// Passing NULL restores the built-in rustls/tokio-tungstenite transport.
+#[unsafe(no_mangle)]
+pub extern "C" fn tl_set_ws_connector(connector: Option<WsConnectFn>) {
+    if let Ok(mut slot) = WS_CONNECTOR.write() {
+        *slot = connector;
+    }
+}
+
+async fn connect_ws(url: &str, identity: DeviceIdentity<'_>) -> Result<WsStream> {
+    let native = WS_CONNECTOR.read().ok().and_then(|slot| *slot);
+    if let Some(connect_fn) = native
+        && url.starts_with("wss://")
+    {
+        let c_url = CString::new(url).context("invalid WebSocket URL")?;
+        let cert_owned = identity.map(|(c, _)| c.to_vec()).unwrap_or_default();
+        let key_owned = identity.map(|(_, k)| k.to_vec()).unwrap_or_default();
+        let (cancel_tx, cancel_rx) =
+            std::os::unix::net::UnixStream::pair().context("create WebSocket cancellation pipe")?;
+        let cancel_fd = cancel_rx.into_raw_fd();
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<std::os::unix::net::UnixStream>>();
+        tokio::task::spawn_blocking(move || {
+            let mut err_buf = [0u8; 512];
+            let (cert_ptr, cert_len) = if cert_owned.is_empty() {
+                (std::ptr::null(), 0)
+            } else {
+                (cert_owned.as_ptr(), cert_owned.len())
+            };
+            let (key_ptr, key_len) = if key_owned.is_empty() {
+                (std::ptr::null(), 0)
+            } else {
+                (key_owned.as_ptr(), key_owned.len())
+            };
+            let fd = unsafe {
+                connect_fn(
+                    c_url.as_ptr(),
+                    cert_ptr,
+                    cert_len,
+                    key_ptr,
+                    key_len,
+                    cancel_fd,
+                    err_buf.as_mut_ptr().cast::<c_char>(),
+                    err_buf.len(),
+                )
+            };
+            let outcome = if fd >= 0 {
+                // Immediately wrap in an owned UnixStream so cancellation drops and closes the fd cleanly.
+                let std_stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
+                std_stream
+                    .set_nonblocking(true)
+                    .map(|()| std_stream)
+                    .map_err(anyhow::Error::from)
+            } else {
+                let end = err_buf
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(err_buf.len());
+                let msg = String::from_utf8_lossy(&err_buf[..end]).trim().to_owned();
+                Err(anyhow::anyhow!(if msg.is_empty() {
+                    "native WebSocket connection failed".to_owned()
+                } else {
+                    msg
+                }))
+            };
+            let _ = tx.send(outcome);
+        });
+        // Dropping this future closes cancel_tx immediately, aborting the native
+        // TLS/WebSocket handshake before it finishes HTTP 101 on the relay.
+        let std_stream = rx.await.context("native WebSocket connector cancelled")??;
+        drop(cancel_tx);
+        return Ok(WsStream::Native(UnixStream::from_std(std_stream)?));
+    }
+    let stream = match identity {
+        Some((cert, key)) => tmux_link::websocket::connect_mtls(url, cert, key).await?,
+        None => tmux_link::websocket::connect(url).await?,
+    };
+    Ok(WsStream::Rust(stream))
+}
+
 async fn authenticated(
     peer: Peer<'_>,
     mut output: Option<&mut Output>,
@@ -72,10 +216,7 @@ async fn authenticated(
             } else {
                 format!("wss://{host}/tmux-link")
             };
-            let stream = match identity {
-                Some((cert, key)) => tmux_link::websocket::connect_mtls(&url, cert, key).await?,
-                None => tmux_link::websocket::connect(&url).await?,
-            };
+            let stream = connect_ws(&url, identity).await?;
             if let Some(output) = output.as_deref_mut() {
                 output.stage("ssh").await?;
             }
@@ -171,23 +312,30 @@ impl Output {
 async fn heartbeat(
     session: &client::Handle<PinnedHost>,
     samples: tokio::sync::mpsc::Sender<u32>,
+    mut probe_rx: tokio::sync::mpsc::Receiver<()>,
 ) -> Result<()> {
     loop {
         let start = tokio::time::Instant::now();
         let ping = session.send_ping();
         tokio::pin!(ping);
-        match timeout(Duration::from_secs(8), &mut ping).await {
+        match timeout(Duration::from_secs(6), &mut ping).await {
             Ok(result) => result?,
             Err(_) => {
                 samples.send(u32::MAX).await?;
-                // Keep at most one outstanding SSH global request.
-                ping.await?;
+                // Bound total wait so a silently half-open socket after a Wi-Fi/5G
+                // switch or iOS sleep disconnects promptly instead of hanging forever.
+                timeout(Duration::from_secs(6), ping)
+                    .await
+                    .context("SSH heartbeat timed out")??;
             }
         }
         ensure!(!session.is_closed(), "SSH connection closed");
         let ms = start.elapsed().as_millis().min((u32::MAX - 1) as u128) as u32;
         samples.send(ms).await?;
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+            Some(()) = probe_rx.recv() => {}
+        }
     }
 }
 
@@ -385,6 +533,7 @@ async fn run(
     let (mut ssh_rx, ssh_tx) = channel.split();
     // Independent pumps keep Ctrl-C responsive while the phone renders a burst of output.
     let (page_errors, mut page_error_rx) = tokio::sync::mpsc::channel(1);
+    let (probe_tx, probe_rx) = tokio::sync::mpsc::channel::<()>(1);
     let upload = async {
         let mut kind = [0; 1];
         let mut bytes = Vec::new();
@@ -438,6 +587,9 @@ async fn run(
                         let _ = page_errors.try_send(());
                     }
                 }
+                3 if count == 0 => {
+                    let _ = probe_tx.try_send(());
+                }
                 _ => bail!("invalid input frame"),
             }
         }
@@ -479,7 +631,7 @@ async fn run(
     let result = tokio::select! {
         result = upload => result,
         result = download => result,
-        result = heartbeat(&session, samples), if framed => result,
+        result = heartbeat(&session, samples, probe_rx), if framed => result,
     };
     // Close even when input validation failed, with a bounded shutdown wait.
     let disconnected = timeout(
@@ -1077,7 +1229,7 @@ pub unsafe extern "C" fn tl_approve_pairing(
                     message: &tmux_link::pairing::Request,
                 ) -> Result<tmux_link::pairing::Reply> {
                     timeout(Duration::from_secs(15), async {
-                        let mut stream = tmux_link::websocket::connect_mtls(url, cert, key).await?;
+                        let mut stream = connect_ws(url, Some((cert, key))).await?;
                         tmux_link::pairing::write(&mut stream, message).await?;
                         tmux_link::pairing::checked(tmux_link::pairing::read(&mut stream).await?)
                     })
@@ -1330,5 +1482,84 @@ mod grid_tests {
                 assert_eq!(rest, [&first[..], b"next"].concat());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn native_ws_connector_bridges_wss_streams_and_propagates_errors() {
+        use std::os::fd::IntoRawFd;
+        use std::os::unix::net::UnixStream as StdUnixStream;
+
+        unsafe extern "C" fn mock_ok(
+            url: *const c_char,
+            cert_der: *const u8,
+            cert_len: usize,
+            key_pkcs8: *const u8,
+            key_len: usize,
+            cancel_fd: i32,
+            _err_buf: *mut c_char,
+            _err_buf_len: usize,
+        ) -> i32 {
+            if cancel_fd >= 0 {
+                let _ = unsafe { StdUnixStream::from_raw_fd(cancel_fd) };
+            }
+            let url_str = unsafe { CStr::from_ptr(url) }.to_str().unwrap_or("");
+            if !url_str.starts_with("wss://")
+                || cert_der.is_null()
+                || cert_len == 0
+                || key_pkcs8.is_null()
+                || key_len == 0
+            {
+                return -1;
+            }
+            let (mut server_end, client_end) = StdUnixStream::pair().unwrap();
+            std::thread::spawn(move || {
+                use std::io::{Read, Write};
+                let mut buf = [0u8; 4];
+                if server_end.read_exact(&mut buf).is_ok() {
+                    let _ = server_end.write_all(&buf);
+                }
+            });
+            client_end.into_raw_fd()
+        }
+
+        unsafe extern "C" fn mock_err(
+            _url: *const c_char,
+            _cert_der: *const u8,
+            _cert_len: usize,
+            _key_pkcs8: *const u8,
+            _key_len: usize,
+            cancel_fd: i32,
+            err_buf: *mut c_char,
+            err_buf_len: usize,
+        ) -> i32 {
+            if cancel_fd >= 0 {
+                let _ = unsafe { StdUnixStream::from_raw_fd(cancel_fd) };
+            }
+            let msg = b"mock native ws failure\0";
+            let n = msg.len().min(err_buf_len);
+            unsafe {
+                std::ptr::copy_nonoverlapping(msg.as_ptr(), err_buf.cast::<u8>(), n);
+            }
+            -1
+        }
+
+        tl_set_ws_connector(Some(mock_ok));
+        let mut stream = connect_ws("wss://center.example/tmux-link", Some((b"cert", b"key")))
+            .await
+            .unwrap();
+        stream.write_all(b"ping").await.unwrap();
+        let mut echoed = [0u8; 4];
+        stream.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"ping");
+        drop(stream);
+
+        tl_set_ws_connector(Some(mock_err));
+        let err = connect_ws("wss://center.example/tmux-link", None)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.to_string(), "mock native ws failure");
+
+        tl_set_ws_connector(None);
     }
 }

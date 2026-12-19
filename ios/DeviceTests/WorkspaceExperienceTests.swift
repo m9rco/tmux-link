@@ -128,84 +128,6 @@ final class WorkspaceExperienceTests: XCTestCase {
     XCTAssertNotNil(model.syncMilliseconds)
   }
 
-  func testBackgroundCompletionWaitsForForegroundAndUsesOneModelCall() async throws {
-    let suite = "background-advice-" + UUID().uuidString
-    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-    defer { defaults.removePersistentDomain(forName: suite) }
-    let client = ClientProfile()
-    let target = ManagedSessionController.Target(clientID: client.id, sessionID: 1, name: "1", instance: "fixture")
-    let claim = ManagedClaim(ticket: "0123456789abcdef", mode: .observe, style: .balanced,
-                             request: .init(messages: [.init(role: "system", content: "Give a choice."),
-                                                       .init(role: "user", content: "Which format?")], max_tokens: 128))
-    let began = expectation(description: "model began in foreground")
-    let ended = expectation(description: "background time ended")
-    let delivered = expectation(description: "original ticket delivered")
-    var finishModel: CheckedContinuation<Data, Never>?
-    var claims = 0
-    var submissions = 0
-    var services = ManagedSessionController.Services()
-    services.beginModelTime = { _ in .init(rawValue: 123) }
-    services.endModelTime = { _ in ended.fulfill() }
-    services.access = { AdvisorAccess(provider: .deepSeek, key: "fixture") }
-    services.claim = { _, _, _ in claims += 1; return .init(enabled: true, claim: claim) }
-    services.model = { _, _ in await withCheckedContinuation { finishModel = $0; began.fulfill() } }
-    services.finish = { _, _, _, ticket, data in
-      submissions += 1
-      XCTAssertEqual(ticket, claim.ticket)
-      XCTAssertEqual(data, Data("answer".utf8))
-      delivered.fulfill()
-    }
-    let controller = ManagedSessionController(defaults: defaults, services: services)
-    controller.updateClients([client])
-    controller.enable(target)
-    controller.setActive(true)
-    await fulfillment(of: [began], timeout: 2)
-    controller.leaveForeground()
-    finishModel?.resume(returning: Data("answer".utf8))
-    await fulfillment(of: [ended], timeout: 2)
-    XCTAssertEqual(submissions, 0)
-    controller.setActive(true)
-    await fulfillment(of: [delivered], timeout: 2)
-    controller.setActive(false)
-    XCTAssertEqual(claims, 1)
-    XCTAssertEqual(submissions, 1)
-  }
-
-  func testSystemExpiryCancelsInFlightAdviceAndEndsBackgroundTimeOnce() async throws {
-    let suite = "advice-expiry-" + UUID().uuidString
-    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-    defer { defaults.removePersistentDomain(forName: suite) }
-    let client = ClientProfile()
-    let target = ManagedSessionController.Target(clientID: client.id, sessionID: 1, name: "1", instance: "fixture")
-    let claim = ManagedClaim(ticket: "0123456789abcdef", mode: .observe, style: .balanced,
-                             request: .init(messages: [], max_tokens: 64))
-    let started = expectation(description: "request started")
-    let cancelled = expectation(description: "request cancelled")
-    var expire: (@MainActor @Sendable () -> Void)?
-    var ended = 0
-    var services = ManagedSessionController.Services()
-    services.beginModelTime = { expire = $0; return .init(rawValue: 321) }
-    services.endModelTime = { _ in ended += 1 }
-    services.access = { AdvisorAccess(provider: .deepSeek, key: "fixture") }
-    services.claim = { _, _, _ in .init(enabled: true, claim: claim) }
-    services.model = { _, _ in
-      started.fulfill()
-      defer { cancelled.fulfill() }
-      try await Task.sleep(for: .seconds(30))
-      return Data()
-    }
-    services.finish = { _, _, _, _, _ in XCTFail("Expired work was submitted") }
-    let controller = ManagedSessionController(defaults: defaults, services: services)
-    controller.updateClients([client])
-    controller.enable(target)
-    controller.setActive(true)
-    await fulfillment(of: [started], timeout: 2)
-    controller.leaveForeground()
-    try XCTUnwrap(expire)()
-    await fulfillment(of: [cancelled], timeout: 2)
-    XCTAssertEqual(ended, 1)
-  }
-
   func testRootControllerOwnsStatusBarVisibility() {
     let root = RootHostingController(rootView: Workspace())
     XCTAssertFalse(root.prefersStatusBarHidden)
@@ -242,6 +164,15 @@ final class WorkspaceExperienceTests: XCTestCase {
     XCTAssertEqual(pump.completeInFlight(), Data("abcdefghij".utf8))
     wait(for: [blocked], timeout: 2)
     XCTAssertEqual(pump.completeInFlight(), Data("0123456789".utf8))
+    XCTAssertNil(pump.completeInFlight())
+
+    // Requeuing an in-flight batch on background preserves exact byte order.
+    let deferred = pump.enqueue(Data("first-".utf8))
+    XCTAssertEqual(deferred, Data("first-".utf8))
+    XCTAssertNil(pump.setPaused(true))
+    XCTAssertNil(pump.enqueue(Data("second".utf8)))
+    pump.requeueInFlight(deferred!)
+    XCTAssertEqual(pump.setPaused(false), Data("first-second".utf8))
     pump.cancel()
   }
 }

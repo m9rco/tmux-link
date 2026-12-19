@@ -5,16 +5,13 @@ final class ShortcutDrawer: UIView, UIGestureRecognizerDelegate {
   private let panel = UIScrollView()
   private let dismiss = UIButton(type: .custom)
   private let reveal = UIButton(type: .custom)
-  private let agentButton = AgentReplyButton(identifier: "terminal.shortcuts.agent")
   private let keys = UIStackView()
   private var isOpen = false
   private lazy var pan = UIPanGestureRecognizer(target: self, action: #selector(drag(_:)))
-  var onVisibilityChange: ((Bool) -> Void)?
-  var onAgentReply: ((String) -> Void)?
   var onQuickInput: ((String) -> Void)?
 
-  // Short, self-contained phrases that work in any program, without waiting
-  // for the agent detector. The host sends them verbatim plus Return.
+  // Short, self-contained phrases that work in any program.
+  // Sent verbatim plus Return as separate input events.
   private static let quickInputs = [
     "Proceed", "Run the tests", "Fix the failures", "Show the diff",
     "Explain the plan", "Summarize progress", "Commit the changes",
@@ -22,7 +19,7 @@ final class ShortcutDrawer: UIView, UIGestureRecognizerDelegate {
   ]
 
   init(in viewport: UIView, accent: UIColor, leave: (() -> Void)? = nil,
-       review: (() -> Void)? = nil, upload: (() -> Void)? = nil, press: @escaping (String) -> Void) {
+       reconnect: (() -> Void)? = nil, upload: (() -> Void)? = nil, press: @escaping (String) -> Void) {
     super.init(frame: viewport.bounds)
     autoresizingMask = [.flexibleWidth, .flexibleHeight]
     viewport.addSubview(self)
@@ -70,15 +67,15 @@ final class ShortcutDrawer: UIView, UIGestureRecognizerDelegate {
       keys.addArrangedSubview(back)
       back.heightAnchor.constraint(equalToConstant: 44).isActive = true
     }
-    if let review {
+    if let reconnect {
       let button = UIButton(type: .system)
-      button.setTitle("决策", for: .normal)
+      button.setTitle("重连", for: .normal)
       button.tintColor = accent
-      button.accessibilityLabel = "分析当前会话的待决问题"
-      button.accessibilityIdentifier = "terminal.review"
+      button.accessibilityLabel = "重新连接当前会话"
+      button.accessibilityIdentifier = "terminal.reconnect"
       button.addAction(UIAction { [weak self] _ in
         self?.settle(open: false)
-        review()
+        reconnect()
       }, for: .touchUpInside)
       keys.addArrangedSubview(button)
       button.heightAnchor.constraint(equalToConstant: 44).isActive = true
@@ -96,15 +93,6 @@ final class ShortcutDrawer: UIView, UIGestureRecognizerDelegate {
       keys.addArrangedSubview(button)
       button.heightAnchor.constraint(equalToConstant: 44).isActive = true
     }
-    agentButton.onInsert = { [weak self] phrase in
-      guard let self else { return }
-      onAgentReply?(phrase)
-      settle(open: false)
-    }
-    keys.addArrangedSubview(agentButton)
-    let agentHeight = agentButton.heightAnchor.constraint(equalToConstant: 44)
-    agentHeight.priority = UILayoutPriority(999)
-    agentHeight.isActive = true
     for phrase in Self.quickInputs {
       let button = UIButton(type: .system)
       button.setTitle(phrase, for: .normal)
@@ -183,13 +171,10 @@ final class ShortcutDrawer: UIView, UIGestureRecognizerDelegate {
   }
 
   func setReady(_ ready: Bool) {
-    for case let button as UIButton in keys.arrangedSubviews where button.accessibilityIdentifier != "terminal.leave" {
+    for case let button as UIButton in keys.arrangedSubviews
+    where button.accessibilityIdentifier != "terminal.leave" && button.accessibilityIdentifier != "terminal.reconnect" {
       button.isEnabled = ready
     }
-  }
-
-  func setAgentContext(_ identity: String?) {
-    agentButton.setAgentContext(identity)
   }
 
   func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
@@ -222,9 +207,7 @@ final class ShortcutDrawer: UIView, UIGestureRecognizerDelegate {
   private func settle(open: Bool) {
     let offscreen = CGAffineTransform(translationX: panel.bounds.width, y: 0)
     if panel.isHidden { panel.transform = offscreen }
-    let changed = isOpen != open
     isOpen = open
-    if changed { onVisibilityChange?(open) }
     panel.isHidden = false
     dismiss.isHidden = !open
     reveal.isHidden = open

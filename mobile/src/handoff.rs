@@ -55,15 +55,14 @@ struct PoolState {
     reaper_running: bool,
 }
 
-// Keep a small bounded pool of idle SSH transports across recent peers while
-// still giving each caller exclusive ownership of the handle it checks out
-// (required when the remote sshd enforces MaxSessions=1).
+// Keep at most one idle SSH transport so list -> attach handoff is instant
+// without hoarding standby tunnels on hosts with a 4-worker pool.
 static LISTED: Mutex<PoolState> = Mutex::new(PoolState {
     entries: Vec::new(),
     reaper_running: false,
 });
-const LIST_HANDOFF: Duration = Duration::from_secs(20);
-const MAX_IDLE_SESSIONS: usize = 4;
+const LIST_HANDOFF: Duration = Duration::from_secs(8);
+const MAX_IDLE_SESSIONS: usize = 1;
 
 fn disconnect_soon(sessions: Vec<client::Handle<PinnedHost>>) {
     for session in sessions {
@@ -173,11 +172,14 @@ pub(super) async fn open_channel(
     key: Option<&PeerKey>,
     output: &mut Output,
 ) -> Result<SessionChannel> {
-    if let Some(session) = key.and_then(take)
-        && let Ok(Ok(channel)) =
+    if let Some(session) = key.and_then(take) {
+        if let Ok(Ok(channel)) =
             timeout(Duration::from_secs(2), session.channel_open_session()).await
-    {
-        return Ok((session, channel));
+        {
+            return Ok((session, channel));
+        }
+        // Release the underlying WebSocket/host tunnel immediately on reuse failure.
+        disconnect_soon(vec![session]);
     }
     // Retry only the channel open. No PTY, attach command, or keystroke has
     // been sent, so a half-open standby cannot duplicate a remote operation.

@@ -25,3 +25,16 @@ char *tl_upload_secure(int fd, int file_fd, const char *host, uint16_t port, con
 void tl_free_error(char *);
 // Returns NULL after approved host reports an outbound tunnel, otherwise an owned error string.
 char *tl_approve_pairing(const char *url, const char *id, const char *request_json, const uint8_t *cert_der, size_t cert_len, const uint8_t *key_pkcs8, size_t key_len);
+// Optional native WebSocket connector (e.g. Apple URLSessionWebSocketTask on iOS).
+// Returns an owned AF_UNIX stream descriptor (>= 0) on success, or -1 on error (writing
+// a NUL-terminated UTF-8 message to err_buf). Takes ownership of cancel_fd (>= 0): when
+// readable/EOF, any in-flight handshake is aborted immediately so no relay tunnel is leaked.
+// Pass NULL to restore the built-in rustls client.
+typedef int (*tl_ws_connect_fn)(
+    const char *url,
+    const uint8_t *cert_der, size_t cert_len,
+    const uint8_t *key_pkcs8, size_t key_len,
+    int cancel_fd,
+    char *err_buf, size_t err_buf_len
+);
+void tl_set_ws_connector(tl_ws_connect_fn fn);

@@ -49,13 +49,6 @@ enum SessionDirectory {
   static func fetch(_ client: ClientProfile) async throws -> [RemoteSession] {
     try await TerminalTransport.list(client)
   }
-
-  static func snapshot(_ candidate: RemoteSession, client: ClientProfile) async throws -> DecisionSnapshot {
-    guard let version = candidate.negotiatedSnapshotVersion else {
-      throw RelayError("请升级这台机器的 agent 以批量读取。也可进入会话，在右侧快捷栏点「决策」。")
-    }
-    return try await TerminalTransport.snapshot(client, session: candidate, version: version)
-  }
 }
 
 final class ProfileStore: ObservableObject {
@@ -156,11 +149,9 @@ struct Workspace: View {
   @ObservedObject var clientLinks = ClientImportLinks()
   @ObservedObject var activity = WorkspaceActivity()
   @StateObject private var store = ProfileStore()
-  @StateObject private var managed = ManagedSessionController()
   @State private var path: [ClientProfile] = []
   @State private var editor: ClientProfile?
   @State private var pairing: HostPairing?
-  @State private var showingProviders = false
   @State private var importedID: UUID?
   @State private var message: String?
   var body: some View {
@@ -170,7 +161,6 @@ struct Workspace: View {
         .toolbar {
           ToolbarItem(placement: .navigationBarTrailing) {
             Menu {
-              Button { showingProviders = true } label: { Label("模型服务", systemImage: "slider.horizontal.3") }
               Button(action: copyKey) { Label("复制手机 SSH 公钥", systemImage: "key") }
             } label: { Image(systemName: "ellipsis.circle") }
             .accessibilityLabel("工作区设置")
@@ -179,21 +169,11 @@ struct Workspace: View {
         .navigationDestination(for: ClientProfile.self) { Sessions(client: $0).id($0) }
     }
     .tint(mint).preferredColorScheme(.dark)
-    .environment(\.sessionListAvailable, activity.isActive && editor == nil && pairing == nil && !showingProviders && message == nil)
-    .environmentObject(managed)
-    .onReceive(store.$clients) { managed.updateClients($0) }
-    .onReceive(activity.$isActive) {
-      if $0 { managed.setActive(UIApplication.shared.isProtectedDataAvailable) } else { managed.leaveForeground() }
-    }
+    .environment(\.sessionListAvailable, activity.isActive && editor == nil && pairing == nil && message == nil)
     .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)) { _ in
       RelayIdentity.clearCache()
       Identity.clearCache()
-      managed.setActive(false)
     }
-    .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
-      if activity.isActive { managed.setActive(true) }
-    }
-    .onReceive(NotificationCenter.default.publisher(for: AdvisorCredential.changed)) { _ in managed.credentialChanged() }
     .onReceive(enrollment.$error) { if let error = $0 { message = error } }
     .task(id: clientLinks.requests.count) { reviewNextLink() }
     .onChange(of: message) { if $0 == nil { reviewNextLink() } }
@@ -215,7 +195,6 @@ struct Workspace: View {
         path = [client]
       }
     }
-    .sheet(isPresented: $showingProviders, onDismiss: { reviewNextLink() }) { AdvisorProviderSettings() }
     .alert(
       message ?? "",
       isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })
@@ -277,7 +256,7 @@ struct Workspace: View {
   }
 
   private func reviewNextLink() {
-    guard editor == nil, pairing == nil, !showingProviders, message == nil, let request = clientLinks.takeNext() else { return }
+    guard editor == nil, pairing == nil, message == nil, let request = clientLinks.takeNext() else { return }
     switch request {
     case .review(let draft): review(draft)
     case .pair(let offer): pairing = offer
@@ -477,7 +456,16 @@ final class SessionListModel: ObservableObject {
       }
     }
     do {
-      let items = try await fetch(client)
+      let items: [RemoteSession]
+      do {
+        items = try await fetch(client)
+      } catch {
+        guard !quietly, sessions.isEmpty, request == revision, !Task.isCancelled,
+              Self.shouldAutoRetry(error) else { throw error }
+        try await Task.sleep(for: .milliseconds(700))
+        guard request == revision, !Task.isCancelled else { return nil }
+        items = try await fetch(client)
+      }
       guard request == revision, !Task.isCancelled else { return nil }
       recordActivity(items)
       // Samples are transient. Publishing a new list for every changing token
@@ -507,6 +495,15 @@ final class SessionListModel: ObservableObject {
     let (seconds, attoseconds) = started.duration(to: .now).components
     let value = seconds * 1_000 + attoseconds / 1_000_000_000_000_000
     return UInt32(clamping: max(0, value))
+  }
+
+  private static func shouldAutoRetry(_ error: Error) -> Bool {
+    if error is CancellationError { return false }
+    let text = error.localizedDescription.lowercased()
+    for permanent in ["rejected", "fingerprint", "host key", "证书", "私钥", "公钥", "无效"] {
+      if text.contains(permanent) { return false }
+    }
+    return true
   }
 
   func clearActivity() {
@@ -552,42 +549,33 @@ final class SessionListModel: ObservableObject {
 }
 
 private struct Sessions: View {
-  @EnvironmentObject private var managed: ManagedSessionController
   @Environment(\.sessionListAvailable) private var workspaceAvailable
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   let client: ClientProfile
   @StateObject private var directory = SessionListModel()
-  @State private var showingAdvisor = false
-  @State private var managedSession: RemoteSession?
-  @State private var pendingSelection: AdvisorSelection?
-  @State private var advisorDestination: AdvisorSelection?
   @State private var onScreen = false
 
   private var observing: Bool {
-    onScreen && workspaceAvailable && !showingAdvisor && managedSession == nil && pendingSelection == nil && advisorDestination == nil
+    onScreen && workspaceAvailable
   }
-  private var polling: Bool { observing && directory.failure == nil && directory.activityPollInterval != nil }
   private var retrying: Bool { observing && directory.failure != nil }
-
-  private var advisorNotice: String? {
-    if directory.loading && directory.sessions.isEmpty { return "正在读取会话…" }
-    if directory.failure != nil && directory.sessions.isEmpty { return "会话列表读取失败，请返回列表刷新。" }
-    return directory.sessions.isEmpty ? "这个客户端暂无会话。" : nil
-  }
 
   var body: some View {
     List {
       Section {
-        Button { showingAdvisor = true } label: {
-          Label("查看待答问题", systemImage: "bubble.left.and.text.bubble.right")
-        }
-        .accessibilityIdentifier("sessions.advisor")
-      }.listRowBackground(panel)
-      Section {
         if directory.loading && directory.sessions.isEmpty {
           ProgressView("正在读取会话…")
         } else if directory.sessions.isEmpty {
-          if directory.failure != nil {
+          if let reason = directory.failure {
+            VStack(alignment: .leading, spacing: 6) {
+              Text("会话列表暂时读取失败").font(.subheadline.weight(.medium))
+              Text(reason).font(.caption).foregroundStyle(.secondary).lineLimit(3)
+            }.padding(.vertical, 4)
+            Button {
+              Task { await refresh() }
+            } label: {
+              Label("重试读取会话", systemImage: "arrow.clockwise")
+            }
             NavigationLink("打开兼容终端") { TerminalView(client: client, session: nil) }
           } else {
             Text("暂无会话").foregroundStyle(.secondary)
@@ -595,41 +583,33 @@ private struct Sessions: View {
         }
         ForEach(directory.sessions) { session in
           let activity = observing ? directory.indicators[session.id] : nil
-          HStack(spacing: 12) {
-            NavigationLink {
-              TerminalView(client: client, session: session)
-            } label: {
-              Label {
-                VStack(alignment: .leading, spacing: 4) {
-                  Text(session.name).font(.body.monospaced())
-                  if let directory = session.directory, !directory.isEmpty {
-                    Text(directory).font(.caption.monospaced()).foregroundStyle(.secondary)
-                      .lineLimit(1).truncationMode(.middle)
-                  }
-                }.padding(.vertical, 7)
-              } icon: {
-                Group {
-                  if activity == .running && !reduceMotion {
-                    ProgressView().progressViewStyle(.circular).controlSize(.small).tint(mint)
-                  } else {
-                    Image(systemName: activity == .running ? "hourglass" : activity == .waiting ? "text.bubble" : "rectangle.split.2x1")
-                      .foregroundStyle(activity == .waiting ? Color.secondary : mint)
-                  }
-                }.frame(width: 22, height: 22).accessibilityHidden(true)
-              }
-              .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
-            }.buttonStyle(.plain).accessibilityValue(activity?.title ?? "").contextMenu {
-              Button("复制会话名称") { UIPasteboard.general.string = session.name }
-              if let directory = session.directory, !directory.isEmpty {
-                Button("复制工作目录") { UIPasteboard.general.string = directory }
-              }
+          NavigationLink {
+            TerminalView(client: client, session: session)
+          } label: {
+            Label {
+              VStack(alignment: .leading, spacing: 4) {
+                Text(session.name).font(.body.monospaced())
+                if let directory = session.directory, !directory.isEmpty {
+                  Text(directory).font(.caption.monospaced()).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle)
+                }
+              }.padding(.vertical, 7)
+            } icon: {
+              Group {
+                if activity == .running && !reduceMotion {
+                  ProgressView().progressViewStyle(.circular).controlSize(.small).tint(mint)
+                } else {
+                  Image(systemName: activity == .running ? "hourglass" : activity == .waiting ? "text.bubble" : "rectangle.split.2x1")
+                    .foregroundStyle(activity == .waiting ? Color.secondary : mint)
+                }
+              }.frame(width: 22, height: 22).accessibilityHidden(true)
             }
-            Button { managedSession = session } label: {
-              Text(isManaged(session) ? "托管中" : "托管").font(.subheadline.weight(.medium)).fixedSize()
-                .frame(minWidth: 44, minHeight: 44)
-            }.buttonStyle(.borderless)
-              .accessibilityLabel((isManaged(session) ? "正在托管会话 " : "托管会话 ") + session.name)
-              .accessibilityIdentifier("sessions.managed.\(session.id)")
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
+          }.buttonStyle(.plain).accessibilityValue(activity?.title ?? "").contextMenu {
+            Button("复制会话名称") { UIPasteboard.general.string = session.name }
+            if let directory = session.directory, !directory.isEmpty {
+              Button("复制工作目录") { UIPasteboard.general.string = directory }
+            }
           }
         }
       } header: {
@@ -643,42 +623,14 @@ private struct Sessions: View {
           Image(systemName: "arrow.clockwise")
         }.disabled(directory.loading).accessibilityLabel("刷新会话")
       }
-      .sheet(isPresented: $showingAdvisor, onDismiss: {
-        if let pendingSelection {
-          advisorDestination = pendingSelection
-          self.pendingSelection = nil
-        }
-      }) {
-        SessionAdvisorView(
-          sessions: directory.sessions, notice: advisorNotice,
-          capture: { try await SessionDirectory.snapshot($0, client: client) }, open: openFromAdvisor)
-          .preferredColorScheme(.dark).tint(mint)
-      }
-      .sheet(item: $managedSession) { session in
-        ManagedSessionView(client: client, session: session)
-          .preferredColorScheme(.dark).tint(mint)
-      }
-      .navigationDestination(isPresented: Binding(
-        get: { advisorDestination != nil }, set: { if !$0 { advisorDestination = nil } })
-      ) {
-        advisorDestination?.terminal
-      }
       .onAppear { onScreen = true }
       .onDisappear { onScreen = false }
       .task(id: observing) {
         directory.clearActivity()
         if observing { await refresh() }
       }
-      .task(id: polling) {
-        guard polling else { return }
-        while !Task.isCancelled, let interval = directory.activityPollInterval {
-          do { try await Task.sleep(for: interval) } catch { return }
-          guard !Task.isCancelled else { return }
-          await refresh(quietly: true)
-        }
-      }
-      // The list never shows a stale-read banner. A failed refresh keeps the
-      // last rows on screen and quietly retries until the client answers.
+      // Retry quietly only after an error; avoid aggressive background list polling
+      // that competes with terminal connections for host standby tunnels.
       .task(id: retrying) {
         guard retrying else { return }
         while !Task.isCancelled {
@@ -689,27 +641,8 @@ private struct Sessions: View {
       }
   }
 
-  private func isManaged(_ session: RemoteSession) -> Bool {
-    managed.targets.contains { $0.clientID == client.id && $0.sessionID == session.id && $0.instance == session.managedInstance }
-  }
-
   @MainActor private func refresh(quietly: Bool = false) async {
-    if let items = await directory.refresh(client, quietly: quietly) { managed.updateSessions(items, client: client) }
-  }
-
-  @MainActor
-  private func openFromAdvisor(_ candidate: RemoteSession) async throws -> Bool {
-    guard let current = await directory.refresh(client) else {
-      try Task.checkCancellation()
-      throw RelayError(directory.failure ?? "会话列表已刷新，请重试。")
-    }
-    try Task.checkCancellation()
-    guard showingAdvisor else { throw CancellationError() }
-    managed.updateSessions(current, client: client)
-    guard let selection = AdvisorSelection(candidate, in: current, client: client) else { return false }
-    pendingSelection = selection
-    showingAdvisor = false
-    return true
+    _ = await directory.refresh(client, quietly: quietly)
   }
 }
 

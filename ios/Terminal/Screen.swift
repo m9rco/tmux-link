@@ -94,7 +94,7 @@ final class TerminalDisplayPump: @unchecked Sendable {
   private var paused = false
   private var cancelled = false
 
-  init(maxBufferedBytes: Int = 65_536) {
+  init(maxBufferedBytes: Int = 262_144) {
     self.maxBufferedBytes = maxBufferedBytes
   }
 
@@ -112,6 +112,28 @@ final class TerminalDisplayPump: @unchecked Sendable {
     }
     pending.append(payload)
     return nil
+  }
+
+  func requeueInFlight(_ batch: Data) {
+    condition.lock()
+    defer { condition.unlock() }
+    inFlight = false
+    guard !cancelled else {
+      pending.removeAll(keepingCapacity: false)
+      condition.broadcast()
+      return
+    }
+    if !batch.isEmpty {
+      if pending.isEmpty {
+        pending = batch
+      } else {
+        var combined = Data(capacity: batch.count + pending.count)
+        combined.append(batch)
+        combined.append(pending)
+        pending = combined
+      }
+    }
+    condition.broadcast()
   }
 
   func completeInFlight() -> Data? {
@@ -204,17 +226,13 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
   private var previouslyConnected = false
   private var connectedAt: Date?
   private var displayPump: TerminalDisplayPump?
-  private var deferredDisplay: (pump: TerminalDisplayPump, encoded: String)?
   private let displayEncoder = DispatchQueue(label: "dev.tmuxlink.terminal-display", qos: .userInitiated)
   private var displayDeadline: Timer?
   private var displayStartedAt = Date()
   private let selectionFeedback = UISelectionFeedbackGenerator()
   private let linkImpactFeedback = UIImpactFeedbackGenerator(style: .light)
   private var attachedClientPID: UInt32?
-  private var drawerOpen = false
-  private var agentIdentity: String?
-  private var contextPoll: Task<Void, Never>?
-  private var pendingReply: Task<Void, Never>?
+  private var webPageLoaded = false
   private let transportBadge = UILabel()
   private var shortcuts: ShortcutDrawer!
   private weak var uploadFlow: SessionUploadFlow?
@@ -304,6 +322,8 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
     bar.spacing = 10
     bar.isLayoutMarginsRelativeArrangement = true
     bar.directionalLayoutMargins = .init(top: 5, leading: 7, bottom: 5, trailing: 7)
+    bar.isUserInteractionEnabled = true
+    bar.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(handleStatusBarTap)))
     status.setContentHuggingPriority(.defaultLow, for: .horizontal)
     transportBadge.setContentHuggingPriority(.required, for: .horizontal)
     latency.setContentHuggingPriority(.required, for: .horizontal)
@@ -321,15 +341,9 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
       stack.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
     ])
     shortcuts = ShortcutDrawer(in: viewport, accent: accent, leave: leave,
-                               review: { [weak self] in self?.reviewDecisions() },
+                               reconnect: { [weak self] in self?.manualReconnect() },
                                upload: { [weak self] in self?.chooseUpload() }) { [weak self] key in self?.press(key) }
-    web.typingKeyboard.onAgentReply = { [weak self] text in self?.insertAgentReply(text) }
-    shortcuts.onAgentReply = web.typingKeyboard.onAgentReply
     shortcuts.onQuickInput = { [weak self] phrase in self?.sendQuickInput(phrase) }
-    shortcuts.onVisibilityChange = { [weak self] open in
-      self?.drawerOpen = open
-      self?.updateAgentMonitoring()
-    }
     if leave != nil {
       let edge = UISwipeGestureRecognizer(target: self, action: #selector(leaveSession))
       edge.direction = .right
@@ -394,70 +408,21 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
     return current
   }
 
-  private func reviewDecisions() {
-    guard active, ready, presentedViewController == nil else { return }
-    web.evaluateJavaScript("decisionScreen()") { [weak self] value, error in
-      guard let self, self.active, self.ready, self.view.window != nil,
-            self.presentedViewController == nil else { return }
-      guard error == nil, let lines = value as? [String: String], let text = lines["text"] else {
-        let alert = UIAlertController(title: "无法读取当前画面", message: "请稍后重新打开决策助手。", preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "好", style: .default))
-        self.present(alert, animated: true)
-        return
-      }
-      // Legacy interactive connections have one visible terminal, without a numeric session ID.
-      let snapshot = DecisionSnapshot(id: max(0, self.target), name: self.heading,
-                                      text: text, context: lines["context"])
-      let alternate = lines["bufferType"] == "alternate"
-      var hostRead: (() async throws -> DecisionSnapshot)?
-      if alternate, let session = self.session, session.negotiatedSnapshotVersion == .v2 {
-        let client = self.client
-        hostRead = { try await SessionDirectory.snapshot(session, client: client) }
-      }
-      let review = DecisionReviewView(snapshot: snapshot, alternate: alternate, hostRead: hostRead) { [weak self] in
-        self?.dismiss(animated: true)
-      }
-      self.present(UIHostingController(rootView: review.preferredColorScheme(.dark)), animated: true)
-    }
+  @objc private func handleStatusBarTap() {
+    guard active, completed else { return }
+    manualReconnect()
   }
 
-  private func showAgentIdentity(_ identity: String?) {
-    agentIdentity = identity
-    web?.typingKeyboard.setAgentContext(identity)
-    shortcuts?.setAgentContext(identity)
-  }
-
-  private func updateAgentMonitoring() {
-    guard active, ready, !verifyingConnection, !backgrounded, let pid = attachedClientPID,
-          drawerOpen || !web.typingKeyboard.isHidden else {
-      contextPoll?.cancel()
-      contextPoll = nil
-      showAgentIdentity(nil)
-      return
-    }
-    guard contextPoll == nil else { return }
-    contextPoll = Task { [weak self, client, target] in
-      while !Task.isCancelled {
-        let identity = try? await TerminalTransport.agentIdentity(client, sessionID: target, attachPID: pid)
-        guard !Task.isCancelled else { return }
-        self?.showAgentIdentity(identity)
-        do { try await Task.sleep(nanoseconds: 3_000_000_000) } catch { return }
-      }
-    }
-  }
-
-  private func insertAgentReply(_ text: String) {
-    guard active, ready, !backgrounded, let expected = agentIdentity, let pid = attachedClientPID else { return }
-    pendingReply?.cancel()
-    pendingReply = Task { [weak self, client, target] in
-      let current = try? await TerminalTransport.agentIdentity(client, sessionID: target, attachPID: pid)
-      guard !Task.isCancelled, let self, active, ready, !backgrounded, attachedClientPID == pid else { return }
-      pendingReply = nil
-      guard current == expected else {
-        showAgentIdentity(nil)
-        return
-      }
-      sendTerminalKey(text)
+  private func manualReconnect() {
+    guard active, !backgrounded else { return }
+    retryTask?.cancel()
+    retryTask = nil
+    retryCount = 0
+    recoveryEnabled = true
+    if !completed {
+      finish("正在重新连接", recoverable: true)
+    } else {
+      scheduleRecovery()
     }
   }
 
@@ -497,7 +462,6 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
       web.typingKeyboard.isHidden = !visible
       view.layoutIfNeeded()
     }
-    updateAgentMonitoring()
     web.evaluateJavaScript(visible ? "trackKeyboardCursor(true)" : "trackKeyboardCursor(false); term.blur()",
                            completionHandler: nil)
   }
@@ -772,7 +736,7 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
     backgrounded = true
     invalidateClipboard()
     uploadFlow?.enteredBackground()
-    if !completed && session?.managedInstance != nil {
+    if !completed {
       recoveryEnabled = true
     }
     resumeCheck?.cancel()
@@ -783,8 +747,6 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
     displayDeadline?.invalidate()
     displayDeadline = nil
     _ = displayPump?.setPaused(true)
-    pendingReply?.cancel()
-    updateAgentMonitoring()
     // Flush any coalesced reading with its original deadline before suspension.
     if !completed { refreshStatus(immediately: true) }
   }
@@ -797,12 +759,22 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
       return
     }
     if !started, navigation == nil {
-      loadTerminalPage()
+      if webPageLoaded {
+        reconnectInPlace()
+      } else {
+        loadTerminalPage()
+      }
     }
     displayStartedAt = Date()
     resumeDisplay()
-    if recoveryEnabled && ready { checkResumedConnection() }
-    updateAgentMonitoring()
+    if webPageLoaded {
+      web.evaluateJavaScript("window.refreshTerminal?.()", completionHandler: nil)
+    }
+    if recoveryEnabled && ready {
+      checkResumedConnection()
+      // Ask Rust to probe the SSH link right away instead of waiting up to 5s.
+      send(3, Data())
+    }
     refreshStatus(immediately: true)
     startIslandIfAvailable()
   }
@@ -816,7 +788,7 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
     let attempt = generation
     resumeCheck?.cancel()
     resumeCheck = Task { [weak self] in
-      do { try await Task.sleep(nanoseconds: 12_000_000_000) } catch { return }
+      do { try await Task.sleep(nanoseconds: 7_000_000_000) } catch { return }
       guard let self, isCurrent(attempt), !backgrounded, resumedAt != nil else { return }
       finish("原连接未响应")
     }
@@ -828,15 +800,41 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
     web?.typingKeyboard.isUserInteractionEnabled = enabled
   }
 
+  private var pagingMode: String {
+    touchPaging ? "agent" : target >= 0 ? "tmux" : "keys"
+  }
+
   private func loadTerminalPage() {
+    webPageLoaded = false
+    dimensions = nil
+    sentDimensions = nil
     let bridge = web.configuration.userContentController
     bridge.removeAllUserScripts()
-    let paging = touchPaging ? "agent" : target >= 0 ? "tmux" : "keys"
     bridge.addUserScript(WKUserScript(
-      source: "window.touchPaging = '\(paging)'; window.terminalConnectionID = \(generation)",
+      source: "window.touchPaging = '\(pagingMode)'; window.terminalConnectionID = \(generation)",
       injectionTime: .atDocumentStart, forMainFrameOnly: true))
     let file = Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "assets")!
     navigation = web.loadFileURL(file, allowingReadAccessTo: file.deletingLastPathComponent())
+  }
+
+  private func reconnectInPlace() {
+    guard active, !completed, !started, !backgrounded else { return }
+    guard webPageLoaded else {
+      loadTerminalPage()
+      return
+    }
+    let attempt = generation
+    sentDimensions = nil
+    web.callAsyncJavaScript("window.prepareReconnect?.(id, paging)",
+                            arguments: ["id": attempt, "paging": pagingMode],
+                            in: nil, in: .page) { [weak self] result in
+      guard let self, self.isCurrent(attempt), !self.started, !self.backgrounded else { return }
+      if case .failure = result {
+        self.loadTerminalPage()
+      } else {
+        self.startSessionTransport()
+      }
+    }
   }
 
   private func isCurrent(_ attempt: Int) -> Bool {
@@ -844,18 +842,24 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
   }
 
   func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-    guard active, !completed else { return }
-    recoveryEnabled = previouslyConnected && session?.managedInstance != nil
-    finish("终端画面已暂停")
+    guard active else { return }
+    webPageLoaded = false
+    if completed {
+      if !backgrounded { scheduleRecovery() }
+      return
+    }
+    finish("终端画面已暂停", recoverable: true)
   }
 
   func webView(_ webView: WKWebView, didFailProvisionalNavigation failed: WKNavigation!, withError error: Error) {
     guard let failed, navigation === failed else { return }
+    webPageLoaded = false
     finish("终端页面加载失败")
   }
 
   func webView(_ webView: WKWebView, didFail failed: WKNavigation!, withError error: Error) {
     guard let failed, navigation === failed else { return }
+    webPageLoaded = false
     finish("终端页面加载失败")
   }
 
@@ -911,9 +915,15 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
     present(browser, animated: true)
   }
   func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-    guard active, !completed, !started, self.navigation === navigation else { return }
+    guard active, !completed, self.navigation === navigation else { return }
     self.navigation = nil
-    guard !backgrounded else { return }
+    webPageLoaded = true
+    guard !started, !backgrounded else { return }
+    startSessionTransport()
+  }
+
+  private func startSessionTransport() {
+    guard active, !completed, !started, !backgrounded else { return }
     started = true
     let attempt = generation
     var pair: [Int32] = [-1, -1]
@@ -977,13 +987,12 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
             DispatchQueue.main.async { [weak self] in
               guard let self, isCurrent(attempt), attachedClientPID == nil, pid > 0 else { return }
               attachedClientPID = pid
-              updateAgentMonitoring()
             }
           } else if kind == 0 {
             if let batch = pump.enqueue(payload) {
               let encoded = batch.base64EncodedString()
               DispatchQueue.main.async { [weak self] in
-                self?.submitEncodedDisplay(encoded, for: pump, attempt: attempt)
+                self?.submitEncodedDisplay(encoded, rawBatch: batch, for: pump, attempt: attempt)
               }
             }
           } else {
@@ -1007,13 +1016,7 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
 
   private func resumeDisplay() {
     guard !backgrounded, let pump = displayPump else { return }
-    let next = pump.setPaused(false)
-    if let deferred = deferredDisplay {
-      deferredDisplay = nil
-      submitEncodedDisplay(deferred.encoded, for: deferred.pump, attempt: generation)
-      return
-    }
-    if let next {
+    if let next = pump.setPaused(false) {
       dispatchDisplayBatch(next, for: pump, attempt: generation)
     } else if pump.hasPendingOrInFlight {
       watchDisplay()
@@ -1022,21 +1025,21 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
 
   private func dispatchDisplayBatch(_ batch: Data, for pump: TerminalDisplayPump, attempt: Int) {
     if batch.count < 4096 {
-      submitEncodedDisplay(batch.base64EncodedString(), for: pump, attempt: attempt)
+      submitEncodedDisplay(batch.base64EncodedString(), rawBatch: batch, for: pump, attempt: attempt)
       return
     }
     displayEncoder.async { [weak self] in
       let encoded = batch.base64EncodedString()
       DispatchQueue.main.async { [weak self] in
-        self?.submitEncodedDisplay(encoded, for: pump, attempt: attempt)
+        self?.submitEncodedDisplay(encoded, rawBatch: batch, for: pump, attempt: attempt)
       }
     }
   }
 
-  private func submitEncodedDisplay(_ encoded: String, for pump: TerminalDisplayPump, attempt: Int) {
+  private func submitEncodedDisplay(_ encoded: String, rawBatch: Data, for pump: TerminalDisplayPump, attempt: Int) {
     guard isCurrent(attempt), displayPump === pump else { return }
     if backgrounded {
-      deferredDisplay = (pump, encoded)
+      pump.requeueInFlight(rawBatch)
       return
     }
     displayStartedAt = Date()
@@ -1045,6 +1048,7 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
                             in: nil, in: .page) { [weak self] result in
       guard let self, self.isCurrent(attempt), self.displayPump === pump else { return }
       if case .failure = result {
+        self.webPageLoaded = false
         self.finish("终端画面未能恢复")
       } else if let next = pump.completeInFlight() {
         self.dispatchDisplayBatch(next, for: pump, attempt: attempt)
@@ -1053,11 +1057,15 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
   }
 
   private func watchDisplay() {
-    guard !backgrounded, (displayPump?.hasPendingOrInFlight == true || deferredDisplay != nil), displayDeadline == nil else { return }
-    let remaining = displayStartedAt.addingTimeInterval(30).timeIntervalSinceNow
-    guard remaining > 0 else { finish("终端显示超时"); return }
+    guard !backgrounded, displayPump?.hasPendingOrInFlight == true, displayDeadline == nil else { return }
+    let remaining = displayStartedAt.addingTimeInterval(15).timeIntervalSinceNow
+    guard remaining > 0 else {
+      webPageLoaded = false
+      finish("终端显示超时")
+      return
+    }
     // Recheck the age of whichever frame is outstanding. A continuous stream
-    // of output uses one timer per 30s, not one timer per render.
+    // of output uses one timer per 15s, not one timer per render.
     displayDeadline = Timer.scheduledTimer(withTimeInterval: remaining, repeats: false) { [weak self] _ in
       self?.displayDeadline = nil
       self?.watchDisplay()
@@ -1099,7 +1107,6 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
       ready = true
       previouslyConnected = true
       if recoveryEnabled, !backgrounded { checkResumedConnection() }
-      updateAgentMonitoring()
       statusBar.isHidden = navigationStatus != nil
       setInputEnabled(!verifyingConnection)
       if !web.typingKeyboard.isHidden {
@@ -1120,7 +1127,6 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
       if verifyingConnection {
         verifyingConnection = false
         setInputEnabled(true)
-        updateAgentMonitoring()
       }
       resumeCheck?.cancel()
       resumeCheck = nil
@@ -1195,7 +1201,6 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
   private static let inputLimit = 1_048_576
 
   private func sendInput(_ bytes: Data) {
-    pendingReply?.cancel()
     for offset in stride(from: 0, to: bytes.count, by: 16384) {
       send(0, bytes.subdata(in: offset..<min(offset + 16384, bytes.count)))
     }
@@ -1304,43 +1309,51 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
   private func scheduleRecovery() {
     guard active, completed, !backgrounded, retryTask == nil, recoveryEnabled else { return }
     let attempt = generation
-    let delay = Self.recoveryDelays[min(retryCount, Self.recoveryDelays.count - 1)]
+    let tryIndex = retryCount
+    let delay = Self.recoveryDelays[min(tryIndex, Self.recoveryDelays.count - 1)]
     retryCount += 1
     status.textColor = .secondaryLabel
-    status.text = "◌  " + lastFailure + "，正在自动重连"
+    status.text = "◌  " + lastFailure + "，正在自动重连（点此重试）"
     retryTask = Task { [weak self, client, session] in
-      do {
-        try await Task.sleep(nanoseconds: delay * 1_000_000_000)
-        if let session {
+      if delay > 0 {
+        do { try await Task.sleep(nanoseconds: delay * 1_000_000_000) }
+        catch { return }
+      }
+      // Go straight to terminal re-attach on the first retry to avoid doubling
+      // tunnel usage and latency. Only verify session existence if a direct
+      // retry also fails.
+      if tryIndex >= 1, let session {
+        do {
           let sessions = try await SessionDirectory.fetch(client)
           try Task.checkCancellation()
           guard sessions.contains(where: { Self.sameSession(session, $0) }) else {
-            self?.retryTask = nil
-            self?.recoveryEnabled = false
-            self?.status.text = "原会话已结束或已更换，请返回会话列表"
+            guard let self, active, generation == attempt else { return }
+            retryTask = nil
+            recoveryEnabled = false
+            status.textColor = .systemOrange
+            status.text = "○  原会话已结束或已更换，请返回会话列表"
             return
           }
+        } catch {
+          guard let self, !Task.isCancelled, active, generation == attempt else { return }
+          retryTask = nil
+          lastFailure = Self.localizedFailure(error.localizedDescription)
+          scheduleRecovery()
+          return
         }
-      } catch {
-        guard let self, !Task.isCancelled, active, generation == attempt else { return }
-        retryTask = nil
-        lastFailure = Self.localizedFailure(error.localizedDescription)
-        scheduleRecovery()
-        return
       }
       guard let self, !Task.isCancelled, active, !backgrounded, generation == attempt else { return }
       retryTask = nil
       completed = false
       started = false
-      dimensions = nil
       sentDimensions = nil
       activityState = TerminalActivityState()
       status.textColor = .secondaryLabel
-      statusBar.directionalLayoutMargins.top = 5
-      statusBar.isHidden = navigationStatus != nil
+      statusBar.directionalLayoutMargins.top = 5 + max(view.safeAreaInsets.top, 20)
+      statusBar.isHidden = false
       startIslandIfAvailable()
       refreshStatus(immediately: true)
-      loadTerminalPage()
+      reconnectInPlace()
     }
   }
 
@@ -1357,10 +1370,7 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
     displayDeadline = nil
     displayPump?.cancel()
     displayPump = nil
-    deferredDisplay = nil
-    pendingReply?.cancel()
     attachedClientPID = nil
-    updateAgentMonitoring()
     setInputEnabled(false)
     if fd >= 0 {
       shutdown(fd, SHUT_RDWR)

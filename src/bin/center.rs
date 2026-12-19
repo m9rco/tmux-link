@@ -64,7 +64,7 @@ async fn main() -> Result<()> {
         pairing.is_none() || listener.local_addr()?.ip().is_loopback(),
         "pairing must bind to loopback behind the authenticated TLS proxy"
     );
-    let slots = Arc::new(Semaphore::new(32));
+    let slots = Arc::new(Semaphore::new(128));
     eprintln!("tmux-link center listening on {}", listener.local_addr()?);
     loop {
         let (mut phone, _) = listener.accept().await?;

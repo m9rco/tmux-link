@@ -55,7 +55,7 @@ extension RemoteSessionTests {
                                            in: nil, contentWorld: .page)
     }
     func visible() async throws -> String {
-      try await web.evaluateJavaScript("decisionScreen().text") as? String ?? ""
+      try await web.evaluateJavaScript("visibleScreenText()") as? String ?? ""
     }
     func generation() async throws -> Int {
       let id = try await web.evaluateJavaScript("window.terminalConnectionID") as? Int

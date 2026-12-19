@@ -22,7 +22,7 @@ const fit = new FitAddon.FitAddon();
 term.loadAddon(new UnicodeGraphemesAddon.UnicodeGraphemesAddon());
 term.loadAddon(fit);
 
-const connectionID = window.terminalConnectionID ?? 0;
+let connectionID = window.terminalConnectionID ?? 0;
 const bridge = {postMessage(message) {
   window.webkit.messageHandlers.terminal.postMessage({...message, connectionID});
 }};
@@ -116,39 +116,30 @@ function keyboardCursor() {
   return {row: line?.querySelector('.xterm-cursor') ? row : -1, rows: term.rows};
 }
 
-// Read xterm's displayed cells only when the user opens decision review.
-// A full-screen application's alternate buffer has no preceding shell history.
-function decisionScreen() {
+function visibleScreenText() {
   const buffer = term.buffer.active;
-  function lines(start, end) {
-    const result = [];
-    let logicalLine = '';
-    function finishLine() {
-      const value = logicalLine.trimEnd();
-      if (value || result[result.length - 1]) result.push(value);
-      logicalLine = '';
-    }
-    for (let y = start; y < end; y++) {
-      const line = buffer.getLine(y);
-      if (!line) continue;
-      if (!line.isWrapped && y > start) finishLine();
-      // xterm may retain off-screen cells from a wider terminal after a resize.
-      for (let x = 0; x < Math.min(line.length, term.cols);) {
-        const cell = line.getCell(x);
-        if (!cell) break;
-        const width = Math.max(1, cell.getWidth());
-        logicalLine += cell.isInvisible() ? ' '.repeat(width) : (cell.getChars() || ' ');
-        x += width;
-      }
-    }
-    finishLine();
-    return result.join('\n').slice(-32768);
+  const result = [];
+  let logicalLine = '';
+  function finishLine() {
+    const value = logicalLine.trimEnd();
+    if (value || result[result.length - 1]) result.push(value);
+    logicalLine = '';
   }
-  // Capture the live grid before pruning chrome on the phone, including a rationale near the top.
   const top = buffer.baseY;
-  const text = lines(top, top + term.rows);
-  const context = buffer.type === 'normal' ? lines(Math.max(0, top - 120), top) : '';
-  return {text, context, bufferType: buffer.type};
+  for (let y = top; y < top + term.rows; y++) {
+    const line = buffer.getLine(y);
+    if (!line) continue;
+    if (!line.isWrapped && y > top) finishLine();
+    for (let x = 0; x < Math.min(line.length, term.cols);) {
+      const cell = line.getCell(x);
+      if (!cell) break;
+      const width = Math.max(1, cell.getWidth());
+      logicalLine += cell.isInvisible() ? ' '.repeat(width) : (cell.getChars() || ' ');
+      x += width;
+    }
+  }
+  finishLine();
+  return result.join('\n');
 }
 
 function requestTerminalKeyboard() {
@@ -171,6 +162,7 @@ function trackKeyboardCursor(enabled) {
   report();
 }
 
+let clearPaneRedrawCover = () => {};
 // tmux can erase a pane with SU (scroll up the entire scrolling region),
 // then send its replacement in a later SSH packet. Keep the painted rows
 // visible across that gap. xterm still processes input and output normally.
@@ -191,6 +183,7 @@ function guardPaneRedraw(screen) {
     cover = null;
     clearTimeout(timer);
   }
+  clearPaneRedrawCover = uncover;
   function resetMargins() { top = 0; bottom = term.rows; }
   term.onResize(resetMargins);
   term.parser.registerEscHandler({final: 'c'}, () => { resetMargins(); return false; });
@@ -253,6 +246,15 @@ const ready = document.fonts.load('14px "Terminal Symbols"', '\ue0b0')
       else if (!measured) bridge.postMessage({cols: term.cols, rows: term.rows});
       measured = true;
     }
+    window.refreshTerminal = () => {
+      clearPaneRedrawCover();
+      fitGrid();
+      if (term.rows > 0) term.refresh(0, term.rows - 1);
+    };
+    window.reportGrid = () => {
+      fitGrid();
+      if (term.cols > 0 && term.rows > 0) bridge.postMessage({cols: term.cols, rows: term.rows});
+    };
     fitGrid();
     const layout = new ResizeObserver(() => {
       fitGrid();
@@ -266,18 +268,39 @@ const ready = document.fonts.load('14px "Terminal Symbols"', '\ue0b0')
 
 // Transport frames may split a UTF-8 scalar. Only give xterm complete scalars
 // so its grapheme state survives the boundary between an emoji and its ZWJ.
-const decoder = new TextDecoder('utf-8', {ignoreBOM: true});
+let decoder = new TextDecoder('utf-8', {ignoreBOM: true});
 let terminalReady = false;
+let resetOnNextOutput = false;
 ready.then(() => { terminalReady = true; });
 function decodeBase64(encoded) {
-  if (typeof Uint8Array.fromBase64 === 'function') return Uint8Array.fromBase64(encoded);
+  if (typeof Uint8Array.fromBase64 === 'function') {
+    try { return Uint8Array.fromBase64(encoded); } catch {}
+  }
   const raw = atob(encoded);
   const bytes = new Uint8Array(raw.length);
   for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
   return bytes;
 }
+window.prepareReconnect = (id, paging) => {
+  window.terminalConnectionID = id;
+  connectionID = id;
+  if (paging) window.touchPaging = paging;
+  decoder = new TextDecoder('utf-8', {ignoreBOM: true});
+  resetOnNextOutput = true;
+  resetInput();
+  clearPaneRedrawCover();
+  if (terminalReady && typeof window.reportGrid === 'function') {
+    window.reportGrid();
+  }
+};
 window.display = async encoded => {
   if (!terminalReady) await ready;
   const text = decoder.decode(decodeBase64(encoded), {stream: true});
-  if (text.length) await new Promise(done => term.write(text, done));
+  if (!text.length) return;
+  if (resetOnNextOutput) {
+    resetOnNextOutput = false;
+    clearPaneRedrawCover();
+    term.reset();
+  }
+  await new Promise(done => term.write(text, done));
 };
