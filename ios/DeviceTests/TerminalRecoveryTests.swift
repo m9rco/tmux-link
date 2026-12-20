@@ -16,6 +16,18 @@ extension RemoteSessionTests {
     ] { XCTAssertFalse(Screen.sameSession(original, replacement)) }
   }
 
+  func testTransientTLSErrorsTriggerFreshSessionRetryAndLocalizeCleanly() {
+    XCTAssertTrue(NativeWebSocketBridge.shouldRetryWithFreshSession(URLError(.secureConnectionFailed)))
+    XCTAssertTrue(NativeWebSocketBridge.shouldRetryWithFreshSession(URLError(.networkConnectionLost)))
+    XCTAssertTrue(NativeWebSocketBridge.shouldRetryWithFreshSession(URLError(.cannotConnectToHost)))
+    XCTAssertFalse(NativeWebSocketBridge.shouldRetryWithFreshSession(URLError(.clientCertificateRejected)))
+    XCTAssertFalse(NativeWebSocketBridge.shouldRetryWithFreshSession(URLError(.cancelled)))
+
+    XCTAssertEqual(Screen.localizedFailure("A TLS error caused the secure connection to fail."), "安全连接中断")
+    XCTAssertEqual(Screen.localizedFailure("The Internet connection appears to be offline."), "网络已离线")
+    XCTAssertEqual(Screen.localizedFailure("The network connection was lost."), "网络连接中断")
+  }
+
   @MainActor
   func testTerminalSurvivesBackgroundAndReattachesAfterDetach() async throws {
     let config = try configuration()

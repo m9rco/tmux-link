@@ -698,6 +698,11 @@ private struct Sessions: View {
           await refresh(quietly: true)
         }
       }
+      .onReceive(NotificationCenter.default.publisher(for: .tmuxLinkNetworkPathChanged)) { note in
+        guard observing, directory.failure != nil,
+              (note.userInfo?["satisfied"] as? Bool) == true else { return }
+        Task { await refresh(quietly: true) }
+      }
   }
 
   @MainActor private func refresh(quietly: Bool = false) async {

@@ -1,7 +1,12 @@
 import CryptoKit
 import Darwin
 import Foundation
+import Network
 import Security
+
+extension Notification.Name {
+  static let tmuxLinkNetworkPathChanged = Notification.Name("dev.tmuxlink.networkPathChanged")
+}
 
 /// Bridges Rust's SSH byte stream onto Apple's native `URLSessionWebSocketTask` (CFNetwork).
 ///
@@ -13,9 +18,31 @@ enum NativeWebSocketBridge {
   private static let cacheLock = NSLock()
   private static var credentialCache: [Data: URLCredential] = [:]
   private static let pool = NativeWebSocketSessionPool()
+  private static let pathWatcher = NetworkPathWatcher { satisfied, interfaceChanged in
+    if interfaceChanged || satisfied {
+      pool.retireAll()
+    }
+    DispatchQueue.main.async {
+      NotificationCenter.default.post(
+        name: .tmuxLinkNetworkPathChanged,
+        object: nil,
+        userInfo: [
+          "satisfied": satisfied,
+          "interfaceChanged": interfaceChanged,
+        ]
+      )
+    }
+  }
 
   static func register() {
     tl_set_ws_connector(nativeWebSocketConnect)
+    pathWatcher.start()
+  }
+
+  /// Non-destructively retires pooled URLSessions so subsequent dials create fresh
+  /// TLS handshakes without interrupting unrelated live WebSockets.
+  static func retireConnections() {
+    pool.retireAll()
   }
 
   static func clearCache() {
@@ -23,6 +50,24 @@ enum NativeWebSocketBridge {
     credentialCache.removeAll()
     cacheLock.unlock()
     pool.reset()
+  }
+
+  /// Transient CFNetwork TLS / network-handover handshake failures that often clear
+  /// immediately on a fresh ephemeral `URLSession` (avoiding stale TLS 1.3 session
+  /// tickets or dead interface sockets after Wi-Fi <-> 4G/5G switches).
+  static func shouldRetryWithFreshSession(_ error: Error) -> Bool {
+    let nsError = error as NSError
+    guard nsError.domain == NSURLErrorDomain else { return false }
+    switch URLError.Code(rawValue: nsError.code) {
+    case .secureConnectionFailed,
+         .networkConnectionLost,
+         .cannotConnectToHost,
+         .cannotFindHost,
+         .dnsLookupFailed:
+      return true
+    default:
+      return false
+    }
   }
 
   /// Materializes a Keychain-backed `URLCredential` (`SecIdentity`) from DER client cert + PKCS#8 P-256 key.
@@ -162,28 +207,193 @@ enum NativeWebSocketBridge {
     keyPKCS8: Data?,
     cancelFd: Int32
   ) throws -> Int32 {
+    let watcher = CancelWatcher(fd: cancelFd)
+    defer { watcher.stop() }
+
     guard let url = URL(string: urlString), url.scheme?.lowercased() == "wss", url.host != nil else {
-      if cancelFd >= 0 { Darwin.close(cancelFd) }
       throw RelayError("无效的 WSS 地址")
     }
     let credential: URLCredential?
     let credentialKey: Data
-    do {
-      if let certDER, let keyPKCS8, !certDER.isEmpty, !keyPKCS8.isEmpty {
-        credential = try urlCredential(certDER: certDER, keyPKCS8: keyPKCS8)
-        credentialKey = Data(SHA256.hash(data: certDER + keyPKCS8))
-      } else {
-        credential = nil
-        credentialKey = Data()
-      }
-    } catch {
-      if cancelFd >= 0 { Darwin.close(cancelFd) }
-      throw error
+    if let certDER, let keyPKCS8, !certDER.isEmpty, !keyPKCS8.isEmpty {
+      credential = try urlCredential(certDER: certDER, keyPKCS8: keyPKCS8)
+      credentialKey = Data(SHA256.hash(data: certDER + keyPKCS8))
+    } else {
+      credential = nil
+      credentialKey = Data()
     }
 
-    let pump = NativeWebSocketPump(pool: pool, url: url, credential: credential, credentialKey: credentialKey)
-    return try pump.connectAndBridge(cancelFd: cancelFd)
+    if watcher.isCancelled {
+      throw RelayError("request cancelled")
+    }
+
+    // Attempt 1: fast path using pooled ephemeral URLSession (reuses TLS 1.3 cache).
+    let firstPump = NativeWebSocketPump(pool: pool, url: url, credential: credential, credentialKey: credentialKey)
+    switch firstPump.connectAndBridge(watcher: watcher) {
+    case .success(let fd):
+      return fd
+    case .failure(let firstError):
+      guard firstError.retryFreshSession, !watcher.isCancelled else {
+        throw RelayError(firstError.message)
+      }
+      // Evict the stale URLSession (non-destructively for any unrelated live sockets)
+      // and immediately retry once with a clean TLS handshake on the active interface.
+      pool.retireSession(for: credentialKey)
+      let freshPump = NativeWebSocketPump(pool: pool, url: url, credential: credential, credentialKey: credentialKey)
+      switch freshPump.connectAndBridge(watcher: watcher) {
+      case .success(let fd):
+        return fd
+      case .failure(let retryError):
+        if retryError.retryFreshSession {
+          pool.retireSession(for: credentialKey)
+        }
+        throw RelayError(retryError.message)
+      }
+    }
   }
+}
+
+/// Watches the Rust-provided `cancel_fd` across one or more dial attempts and owns closing it.
+private final class CancelWatcher {
+  private let lock = NSLock()
+  private var cancelled = false
+  private var closed = false
+  private var activeCancelHandler: (() -> Void)?
+  private var source: DispatchSourceRead?
+  private let fd: Int32
+
+  init(fd: Int32) {
+    self.fd = fd
+    guard fd >= 0 else { return }
+    var pfd = pollfd(fd: fd, events: Int16(POLLIN | POLLHUP | POLLERR), revents: 0)
+    if Darwin.poll(&pfd, 1, 0) > 0 {
+      cancelled = true
+      closed = true
+      Darwin.close(fd)
+      return
+    }
+    let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: DispatchQueue.global(qos: .userInitiated))
+    src.setEventHandler { [weak self] in
+      self?.triggerCancel()
+    }
+    src.setCancelHandler {
+      Darwin.close(fd)
+    }
+    source = src
+    src.resume()
+  }
+
+  var isCancelled: Bool {
+    lock.lock()
+    let value = cancelled
+    lock.unlock()
+    return value
+  }
+
+  func setActiveHandler(_ handler: (() -> Void)?) -> Bool {
+    lock.lock()
+    if cancelled {
+      lock.unlock()
+      return false
+    }
+    activeCancelHandler = handler
+    lock.unlock()
+    return true
+  }
+
+  private func triggerCancel() {
+    lock.lock()
+    if cancelled {
+      lock.unlock()
+      return
+    }
+    cancelled = true
+    let handler = activeCancelHandler
+    activeCancelHandler = nil
+    lock.unlock()
+    handler?()
+  }
+
+  func stop() {
+    lock.lock()
+    activeCancelHandler = nil
+    let src = source
+    source = nil
+    let shouldCloseRaw = !closed && src == nil && fd >= 0
+    closed = true
+    lock.unlock()
+    src?.cancel()
+    if shouldCloseRaw {
+      Darwin.close(fd)
+    }
+  }
+}
+
+/// Monitors iOS network interface transitions (Wi-Fi <-> 4G/5G, offline <-> online)
+/// so stale TLS sessions are retired immediately and disconnected terminals reconnect at 0ms.
+private final class NetworkPathWatcher {
+  private let lock = NSLock()
+  private let queue = DispatchQueue(label: "dev.tmuxlink.network-path", qos: .utility)
+  private var monitor: NWPathMonitor?
+  private var lastSignature: String?
+  private var lastInterfaces: String?
+  private let onChange: (Bool, Bool) -> Void
+
+  init(onChange: @escaping (Bool, Bool) -> Void) {
+    self.onChange = onChange
+  }
+
+  func start() {
+    lock.lock()
+    guard monitor == nil else {
+      lock.unlock()
+      return
+    }
+    let mon = NWPathMonitor()
+    mon.pathUpdateHandler = { [weak self] path in
+      self?.handle(path)
+    }
+    monitor = mon
+    lock.unlock()
+    mon.start(queue: queue)
+  }
+
+  private func handle(_ path: NWPath) {
+    let satisfied = path.status == .satisfied
+    let activeInterfaces = path.availableInterfaces
+      .filter { path.usesInterfaceType($0.type) }
+      .map { "\($0.name):\(Self.typeLabel($0.type))" }
+      .sorted()
+      .joined(separator: ",")
+    let signature = "\(satisfied ? "up" : "down")|\(activeInterfaces)"
+
+    lock.lock()
+    let previousSignature = lastSignature
+    let previousInterfaces = lastInterfaces
+    lastSignature = signature
+    lastInterfaces = activeInterfaces
+    lock.unlock()
+
+    // Ignore the initial baseline path emission at launch.
+    guard let previousSignature, previousSignature != signature else { return }
+    let interfaceChanged = satisfied && previousInterfaces != activeInterfaces
+    onChange(satisfied, interfaceChanged)
+  }
+
+  private static func typeLabel(_ type: NWInterface.InterfaceType) -> String {
+    switch type {
+    case .wifi: return "wifi"
+    case .cellular: return "cell"
+    case .wiredEthernet: return "eth"
+    case .loopback: return "lo"
+    default: return "other"
+    }
+  }
+}
+
+private struct PumpOpenError: Error {
+  let message: String
+  let retryFreshSession: Bool
 }
 
 /// Shared ephemeral `URLSession` pool keyed by mTLS credential identity so
@@ -231,6 +441,25 @@ private final class NativeWebSocketSessionPool: NSObject, URLSessionDelegate, UR
     lock.lock()
     pumps.removeValue(forKey: ObjectIdentifier(task))
     lock.unlock()
+  }
+
+  /// Retires one credential's pooled `URLSession` cleanly without killing unrelated live tasks.
+  func retireSession(for credentialKey: Data) {
+    lock.lock()
+    let old = sessions.removeValue(forKey: credentialKey)
+    lock.unlock()
+    old?.finishTasksAndInvalidate()
+  }
+
+  /// Retires all pooled `URLSession`s cleanly (used on Wi-Fi <-> 4G/5G path changes).
+  func retireAll() {
+    lock.lock()
+    let oldSessions = Array(sessions.values)
+    sessions.removeAll()
+    lock.unlock()
+    for session in oldSessions {
+      session.finishTasksAndInvalidate()
+    }
   }
 
   func reset() {
@@ -317,6 +546,12 @@ private final class NativeWebSocketSessionPool: NSObject, URLSessionDelegate, UR
     pump(for: task)?.handleComplete(error: error)
     unregister(task: task)
   }
+
+  func urlSession(_ session: URLSession, didBecomeInvalidWithError error: Error?) {
+    lock.lock()
+    sessionCredentials.removeValue(forKey: ObjectIdentifier(session))
+    lock.unlock()
+  }
 }
 
 private final class NativeWebSocketPump {
@@ -327,7 +562,7 @@ private final class NativeWebSocketPump {
 
   private let stateLock = NSLock()
   private var openFinished = false
-  private var openError: String?
+  private var openError: PumpOpenError?
   private var closed = false
 
   private let sendCondition = NSCondition()
@@ -350,28 +585,15 @@ private final class NativeWebSocketPump {
     self.credentialKey = credentialKey
   }
 
-  func connectAndBridge(cancelFd: Int32) throws -> Int32 {
-    // Watch cancelFd so a cancelled Rust future aborts the TLS/HTTP handshake
-    // immediately instead of completing HTTP 101 and leaking a host tunnel.
-    var cancelSource: DispatchSourceRead?
-    if cancelFd >= 0 {
-      var pfd = pollfd(fd: cancelFd, events: Int16(POLLIN | POLLHUP | POLLERR), revents: 0)
-      if Darwin.poll(&pfd, 1, 0) > 0 {
-        Darwin.close(cancelFd)
-        throw RelayError("request cancelled")
-      }
-      let source = DispatchSource.makeReadSource(fileDescriptor: cancelFd, queue: DispatchQueue.global(qos: .userInitiated))
-      source.setEventHandler { [weak self] in
-        self?.finishOpen(error: "request cancelled")
-        self?.tearDown()
-      }
-      source.setCancelHandler {
-        Darwin.close(cancelFd)
-      }
-      source.resume()
-      cancelSource = source
+  func connectAndBridge(watcher: CancelWatcher) -> Result<Int32, PumpOpenError> {
+    let armed = watcher.setActiveHandler { [weak self] in
+      self?.finishOpen(error: PumpOpenError(message: "request cancelled", retryFreshSession: false))
+      self?.tearDown()
     }
-    defer { cancelSource?.cancel() }
+    guard armed else {
+      return .failure(PumpOpenError(message: "request cancelled", retryFreshSession: false))
+    }
+    defer { _ = watcher.setActiveHandler(nil) }
 
     let wsTask = pool.makeTask(url: url, credentialKey: credentialKey, credential: credential, pump: self)
     stateLock.lock()
@@ -381,15 +603,15 @@ private final class NativeWebSocketPump {
 
     if alreadyClosed {
       tearDown()
-      throw RelayError("request cancelled")
+      return .failure(PumpOpenError(message: "request cancelled", retryFreshSession: false))
     }
 
     wsTask.resume()
 
-    if openSemaphore.wait(timeout: .now() + .seconds(15)) == .timedOut {
-      finishOpen(error: "WebSocket connection timed out")
+    if openSemaphore.wait(timeout: .now() + .seconds(12)) == .timedOut {
+      finishOpen(error: PumpOpenError(message: "连接超时", retryFreshSession: false))
       tearDown()
-      throw RelayError("连接超时")
+      return .failure(PumpOpenError(message: "连接超时", retryFreshSession: false))
     }
 
     stateLock.lock()
@@ -398,13 +620,13 @@ private final class NativeWebSocketPump {
 
     if let err {
       tearDown()
-      throw RelayError(err)
+      return .failure(err)
     }
 
     var pair: [Int32] = [-1, -1]
     guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else {
       tearDown()
-      throw RelayError("本地连接失败")
+      return .failure(PumpOpenError(message: "本地连接失败", retryFreshSession: false))
     }
 
     var one: Int32 = 1
@@ -430,7 +652,7 @@ private final class NativeWebSocketPump {
     startKeepalive()
     startUploadPump()
     startDownloadPump()
-    return rustFd
+    return .success(rustFd)
   }
 
   func handleOpen() {
@@ -438,25 +660,26 @@ private final class NativeWebSocketPump {
   }
 
   func handleClose(code: URLSessionWebSocketTask.CloseCode) {
-    finishOpen(error: "WebSocket closed (\(code.rawValue))")
+    finishOpen(error: PumpOpenError(message: "WebSocket closed (\(code.rawValue))", retryFreshSession: false))
     tearDown()
   }
 
   func handleComplete(error: Error?) {
     if let error {
-      finishOpen(error: error.localizedDescription)
+      let retryFresh = NativeWebSocketBridge.shouldRetryWithFreshSession(error)
+      finishOpen(error: PumpOpenError(message: error.localizedDescription, retryFreshSession: retryFresh))
     } else {
-      finishOpen(error: "WebSocket closed")
+      finishOpen(error: PumpOpenError(message: "WebSocket closed", retryFreshSession: false))
     }
     tearDown()
   }
 
   func handlePoolReset() {
-    finishOpen(error: "WebSocket session reset")
+    finishOpen(error: PumpOpenError(message: "WebSocket session reset", retryFreshSession: false))
     tearDown()
   }
 
-  private func finishOpen(error: String?) {
+  private func finishOpen(error: PumpOpenError?) {
     stateLock.lock()
     if openFinished {
       stateLock.unlock()

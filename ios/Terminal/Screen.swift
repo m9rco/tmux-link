@@ -361,12 +361,36 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
                                           name: UIScene.didEnterBackgroundNotification, object: nil)
     NotificationCenter.default.addObserver(self, selector: #selector(sceneChanged(_:)),
                                           name: UIScene.didActivateNotification, object: nil)
+    NotificationCenter.default.addObserver(self, selector: #selector(networkPathChanged(_:)),
+                                          name: .tmuxLinkNetworkPathChanged, object: nil)
   }
 
   @objc private func sceneChanged(_ notification: Notification) {
     guard let scene = notification.object as? UIScene, scene === viewIfLoaded?.window?.windowScene else { return }
     if notification.name == UIScene.didEnterBackgroundNotification { pauseStatus() }
     else { resumeStatus() }
+  }
+
+  @objc private func networkPathChanged(_ notification: Notification) {
+    guard active, !backgrounded else { return }
+    let satisfied = (notification.userInfo?["satisfied"] as? Bool) ?? true
+    let interfaceChanged = (notification.userInfo?["interfaceChanged"] as? Bool) ?? false
+    guard satisfied else { return }
+    if completed {
+      // Network just switched or came back online: wake immediately instead of
+      // waiting out an old exponential backoff timer.
+      retryTask?.cancel()
+      retryTask = nil
+      retryCount = 0
+      recoveryEnabled = true
+      scheduleRecovery()
+    } else if ready && interfaceChanged {
+      // Active interface switched (e.g. Wi-Fi <-> 4G/5G): probe the live SSH
+      // channel right away with a short deadline so a blackholed socket reattaches
+      // within ~3.5s instead of waiting for the full heartbeat timeout.
+      checkResumedConnection(timeoutSeconds: 3.5)
+      send(3, Data())
+    }
   }
   private func chooseUpload() {
     guard active, ready, !backgrounded, !verifyingConnection, presentedViewController == nil else { return }
@@ -415,6 +439,7 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
 
   private func manualReconnect() {
     guard active, !backgrounded else { return }
+    NativeWebSocketBridge.retireConnections()
     retryTask?.cancel()
     retryTask = nil
     retryCount = 0
@@ -779,7 +804,7 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
     startIslandIfAvailable()
   }
 
-  private func checkResumedConnection() {
+  private func checkResumedConnection(timeoutSeconds: Double = 5.0) {
     // A suspended TCP connection may look writable until the next SSH ping.
     // Once its last reading is stale, enable typing only after a new reading.
     resumedAt = Date()
@@ -787,8 +812,9 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
     setInputEnabled(!verifyingConnection)
     let attempt = generation
     resumeCheck?.cancel()
+    let waitNs = UInt64(max(1.0, timeoutSeconds) * 1_000_000_000)
     resumeCheck = Task { [weak self] in
-      do { try await Task.sleep(nanoseconds: 7_000_000_000) } catch { return }
+      do { try await Task.sleep(nanoseconds: waitNs) } catch { return }
       guard let self, isCurrent(attempt), !backgrounded, resumedAt != nil else { return }
       finish("原连接未响应")
     }
@@ -1274,18 +1300,34 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
   }
 
   nonisolated static func localizedFailure(_ message: String) -> String {
-    switch message.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+    let lower = message.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    switch lower {
     case "disconnected", "connection closed", "closed", "connection reset by peer", "broken pipe":
       return "连接已断开"
     case "connection refused":
       return "连接被拒绝"
-    case "connection timed out", "timed out", "timeout":
+    case "connection timed out", "timed out", "timeout", "the request timed out.":
       return "连接超时"
     case "network is unreachable", "no route to host":
       return "网络不可达"
     case "not connected":
       return "尚未连接"
     default:
+      if lower.contains("tls error") || lower.contains("secure connection") {
+        return "安全连接中断"
+      }
+      if lower.contains("network connection was lost") {
+        return "网络连接中断"
+      }
+      if lower.contains("appears to be offline") {
+        return "网络已离线"
+      }
+      if lower.contains("could not connect to the server") || lower.contains("cannot connect to host") {
+        return "暂时无法连接服务器"
+      }
+      if lower.contains("hostname could not be found") || lower.contains("specified hostname") {
+        return "网络域名解析失败"
+      }
       return message
     }
   }
@@ -1303,7 +1345,7 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
     return original.name == current.name
   }
 
-  private static let recoveryDelays: [UInt64] = [0, 1, 3, 5, 8, 13, 20, 30]
+  private static let recoveryDelays: [UInt64] = [0, 1, 2, 3, 4, 5, 8]
   private var lastFailure = "连接已断开"
 
   private func scheduleRecovery() {
@@ -1313,16 +1355,18 @@ final class Screen: UIViewController, WKScriptMessageHandler, WKNavigationDelega
     let delay = Self.recoveryDelays[min(tryIndex, Self.recoveryDelays.count - 1)]
     retryCount += 1
     status.textColor = .secondaryLabel
-    status.text = "◌  " + lastFailure + "，正在自动重连（点此重试）"
+    status.text = tryIndex < 2
+      ? "◌  " + lastFailure + "，正在自动重连…"
+      : "◌  " + lastFailure + "，正在自动重连（点此立即重试）"
     retryTask = Task { [weak self, client, session] in
       if delay > 0 {
         do { try await Task.sleep(nanoseconds: delay * 1_000_000_000) }
         catch { return }
       }
-      // Go straight to terminal re-attach on the first retry to avoid doubling
-      // tunnel usage and latency. Only verify session existence if a direct
-      // retry also fails.
-      if tryIndex >= 1, let session {
+      // Go straight to terminal re-attach on the first retries so brief network
+      // handovers recover in a single RTT. Only verify session existence after
+      // repeated failures.
+      if tryIndex >= 3, let session {
         do {
           let sessions = try await SessionDirectory.fetch(client)
           try Task.checkCancellation()
