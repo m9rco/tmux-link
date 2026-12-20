@@ -840,7 +840,13 @@ final class RemoteSessionTests: XCTestCase {
   @MainActor
   func testDrawerQuickInputs() throws {
     let viewport = UIView(frame: CGRect(x: 0, y: 0, width: 360, height: 640))
-    let drawer = ShortcutDrawer(in: viewport, accent: .systemMint) { _ in XCTFail("Unexpected terminal key") }
+    let drawer = ShortcutDrawer(
+      in: viewport,
+      accent: .systemMint,
+      leave: {},
+      reconnect: {},
+      upload: {}
+    ) { _ in XCTFail("Unexpected terminal key") }
     var sent: [String] = []
     drawer.onQuickInput = { sent.append($0) }
     drawer.setReady(true)
@@ -848,23 +854,34 @@ final class RemoteSessionTests: XCTestCase {
     let buttons = descendants(drawer).filter {
       $0.accessibilityIdentifier?.hasPrefix("terminal.quick.") == true
     }.compactMap { $0 as? UIButton }
-    XCTAssertEqual(buttons.count, 9)
-    XCTAssertTrue(buttons.allSatisfy { $0.configuration == nil })
+    XCTAssertEqual(buttons.count, 10)
     XCTAssertTrue(buttons.allSatisfy { $0.isEnabled })
-    let titles = Set(buttons.compactMap { $0.title(for: .normal) })
-    XCTAssertEqual(titles.count, 9)
-    XCTAssertTrue(titles.contains("Proceed"))
-    XCTAssertTrue(titles.contains("Run the tests"))
-    XCTAssertTrue(titles.contains("/compact"))
-    XCTAssertFalse(titles.contains("Yes"))
-    XCTAssertFalse(titles.contains("No"))
-    XCTAssertFalse(titles.contains("Ack"))
-    XCTAssertFalse(titles.contains("/help"))
-    XCTAssertTrue(titles.allSatisfy { $0 == $0.trimmingCharacters(in: .whitespacesAndNewlines) })
-    let compact = try XCTUnwrap(buttons.first { $0.title(for: .normal) == "/compact" })
+    let ids = Set(buttons.compactMap { $0.accessibilityIdentifier })
+    XCTAssertEqual(ids.count, 10)
+    XCTAssertTrue(ids.contains("terminal.quick.proceed"))
+    XCTAssertTrue(ids.contains("terminal.quick.runthetests"))
+    XCTAssertTrue(ids.contains("terminal.quick.committhechanges"))
+    XCTAssertTrue(ids.contains("terminal.quick.commitandpushthechanges"))
+    XCTAssertTrue(ids.contains("terminal.quick.compact"))
+    XCTAssertTrue(ids.contains("terminal.quick.models"))
+    XCTAssertTrue(ShortcutDrawer.quickInputs.allSatisfy {
+      $0.phrase == $0.phrase.trimmingCharacters(in: .whitespacesAndNewlines)
+    })
+    let commitAndPush = try XCTUnwrap(buttons.first {
+      $0.accessibilityIdentifier == "terminal.quick.commitandpushthechanges"
+    })
+    commitAndPush.sendActions(for: .touchUpInside)
+    let compact = try XCTUnwrap(buttons.first { $0.accessibilityIdentifier == "terminal.quick.compact" })
     compact.sendActions(for: .touchUpInside)
-    XCTAssertEqual(sent, ["/compact"])
+    XCTAssertEqual(sent, ["Commit and push the changes", "/compact"])
+
+    let leave = try XCTUnwrap(descendants(drawer).first { $0.accessibilityIdentifier == "terminal.leave" } as? UIButton)
+    let reconnect = try XCTUnwrap(descendants(drawer).first { $0.accessibilityIdentifier == "terminal.reconnect" } as? UIButton)
+    let upload = try XCTUnwrap(descendants(drawer).first { $0.accessibilityIdentifier == "terminal.upload" } as? UIButton)
     drawer.setReady(false)
+    XCTAssertTrue(leave.isEnabled)
+    XCTAssertTrue(reconnect.isEnabled)
+    XCTAssertFalse(upload.isEnabled)
     XCTAssertTrue(buttons.allSatisfy { !$0.isEnabled })
   }
 
