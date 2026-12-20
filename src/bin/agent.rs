@@ -24,6 +24,8 @@ mod codemaker_status;
 mod managed;
 #[path = "agent/managed_decision.rs"]
 mod managed_decision;
+#[path = "agent/new_session.rs"]
+mod new_session;
 #[path = "agent/snapshot.rs"]
 mod snapshot;
 #[path = "agent/upload.rs"]
@@ -133,6 +135,9 @@ fn attach() -> Result<()> {
         .as_deref()
         .map(|v| v.to_str().context("invalid request"))
         .transpose()?;
+    if command == Some("tmux-link-new-session-v1") {
+        return new_session::create();
+    }
     if let Some(command) = command
         && command.split(' ').next() == Some("tmux-link-upload-v1")
     {

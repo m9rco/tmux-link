@@ -18,6 +18,15 @@ pub fn valid_managed_action(action: &str) -> bool {
 }
 
 pub const MAX_ADVICE_RESPONSE: usize = 64 * 1024;
+pub const MAX_NEW_SESSION_REQUEST: usize = 4 * 1024;
+
+pub fn valid_session_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, ':' | '.'))
+}
 
 pub fn valid_managed_instance(token: &str) -> bool {
     let mut parts = token.split('-');

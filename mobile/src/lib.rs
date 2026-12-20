@@ -910,12 +910,55 @@ pub unsafe extern "C" fn tl_advice_secure(
     }
 }
 
+/// Create a new detached tmux session over the pinned SSH channel.
+/// # Safety
+/// Same ownership and identity requirements as tl_open_secure. Supply either (NULL, 0)
+/// or a readable UTF-8 JSON buffer of at most MAX_NEW_SESSION_REQUEST bytes.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn tl_new_session_secure(
+    fd: i32,
+    host: *const c_char,
+    port: u16,
+    user: *const c_char,
+    pin: *const c_char,
+    seed: *const u8,
+    payload: *const u8,
+    size: usize,
+    cert_der: *const u8,
+    cert_len: usize,
+    key_pkcs8: *const u8,
+    key_len: usize,
+) -> *mut c_char {
+    let data = match (payload.is_null(), size) {
+        (true, 0) => Some(&[][..]),
+        (false, 0..=tmux_link::MAX_NEW_SESSION_REQUEST) => {
+            Some(unsafe { std::slice::from_raw_parts(payload, size) })
+        }
+        _ => None,
+    };
+    unsafe {
+        open_inner(
+            fd,
+            host,
+            port,
+            user,
+            pin,
+            seed,
+            Target::NewSession(data),
+            Some((cert_der, cert_len, key_pkcs8, key_len)),
+            false,
+        )
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Target<'a> {
     Terminal(Option<u64>),
     TrackedTerminal(i64),
     AgentContext(i64, u32),
     List,
+    NewSession(Option<&'a [u8]>),
     Upload(upload::Request<'a>),
     SnapshotV1(i64),
     SnapshotV2(i64),
@@ -959,6 +1002,9 @@ unsafe fn open_inner(
                 id >= 0 && tmux_link::managed_remote_action(action).is_some(),
                 "invalid managed request"
             );
+        }
+        if let Target::NewSession(body) = target {
+            let _ = body.context("invalid new session request")?;
         }
         if let Target::Advice(id, instance, ticket, body) = target {
             ensure!(
@@ -1074,6 +1120,7 @@ unsafe fn open_inner(
                         (command, 1024 * 1024)
                     }
                     Target::List => (String::from("tmux-link-list"), 1024 * 1024),
+                    Target::NewSession(_) => (String::from("tmux-link-new-session-v1"), 64 * 1024),
                     Target::Managed(id, action) => {
                         (format!("tmux-link-managed-v1 {action} {id}"), 1024 * 1024)
                     }
@@ -1083,10 +1130,14 @@ unsafe fn open_inner(
                 };
                 let capture = !matches!(target, Target::List);
                 let managed = matches!(target, Target::Managed(..) | Target::Advice(..));
+                let creating = matches!(target, Target::NewSession(_));
                 let (session, mut channel) = connection;
                 let rpc = timeout(Duration::from_secs(15), async {
                     channel.exec(true, command).await?;
-                    if let Target::Advice(_, _, Some(_), Some(data)) = target {
+                    if let Target::Advice(_, _, Some(_), Some(data))
+                    | Target::NewSession(Some(data)) = target
+                        && !data.is_empty()
+                    {
                         channel.data(data).await?;
                     }
                     if capture {
@@ -1106,6 +1157,7 @@ unsafe fn open_inner(
                                 error.extend_from_slice(&data[..data.len().min(256 - error.len())]);
                             }
                             ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
+                            ChannelMsg::Failure if creating => bail!("new session unsupported"),
                             ChannelMsg::Failure if managed => bail!("managed unsupported"),
                             ChannelMsg::Failure if capture => {
                                 bail!("snapshot unsupported")
@@ -1116,6 +1168,24 @@ unsafe fn open_inner(
                     }
                     if capture && status != Some(0) {
                         let diagnostic = String::from_utf8_lossy(&error);
+                        if creating {
+                            if diagnostic.contains("unsupported request") {
+                                bail!("new session unsupported");
+                            }
+                            if diagnostic.contains("duplicate session") {
+                                bail!("duplicate session");
+                            }
+                            if diagnostic.contains("directory not found") {
+                                bail!("directory not found");
+                            }
+                            if diagnostic.contains("invalid session name") {
+                                bail!("invalid session name");
+                            }
+                            if diagnostic.contains("invalid directory") {
+                                bail!("invalid directory");
+                            }
+                            bail!("new session unavailable");
+                        }
                         if matches!(target, Target::AgentContext(..)) {
                             bail!("agent context unavailable");
                         }

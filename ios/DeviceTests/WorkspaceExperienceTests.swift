@@ -128,6 +128,24 @@ final class WorkspaceExperienceTests: XCTestCase {
     XCTAssertNotNil(model.syncMilliseconds)
   }
 
+  func testInsertCreatedSessionUpdatesListClearsFailureAndKeepsSortOrder() async throws {
+    let client = ClientProfile()
+    let model = SessionListModel { _ in throw URLError(.networkConnectionLost) }
+    _ = await model.refresh(client)
+    XCTAssertEqual(model.phase, .failed)
+
+    model.insert(RemoteSession(id: 9, name: "zeta", directory: "/work/z"))
+    XCTAssertEqual(model.phase, .ready)
+    XCTAssertEqual(model.sessions.map(\.name), ["zeta"])
+
+    model.insert(RemoteSession(id: 3, name: "alpha", directory: "/work/a"))
+    XCTAssertEqual(model.sessions.map(\.name), ["alpha", "zeta"])
+
+    model.insert(RemoteSession(id: 9, name: "beta", directory: "/work/b"))
+    XCTAssertEqual(model.sessions.map(\.id), [3, 9])
+    XCTAssertEqual(model.sessions.map(\.name), ["alpha", "beta"])
+  }
+
   func testRootControllerOwnsStatusBarVisibility() {
     let root = RootHostingController(rootView: Workspace())
     XCTAssertFalse(root.prefersStatusBarHidden)

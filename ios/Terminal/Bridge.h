@@ -13,6 +13,9 @@ char *tl_open_secure(int fd, const char *host, uint16_t port, const char *user, 
 char *tl_open_secure_fitted(int fd, const char *host, uint16_t port, const char *user, const char *pin, const uint8_t *seed, int64_t target, const uint8_t *cert_der, size_t cert_len, const uint8_t *key_pkcs8, size_t key_len);
 // A zero client PID starts a fitted, tracked attach. A positive PID reads its current pane context as JSON.
 char *tl_agent_context_secure(int fd, const char *host, uint16_t port, const char *user, const char *pin, const uint8_t *seed, int64_t session_id, uint32_t client_pid, const uint8_t *cert_der, size_t cert_len, const uint8_t *key_pkcs8, size_t key_len);
+// Create a detached tmux session over pinned SSH. Payload is optional UTF-8 JSON
+// {"name":...,"directory":...}; on success the socket receives one unframed RemoteSession JSON.
+char *tl_new_session_secure(int fd, const char *host, uint16_t port, const char *user, const char *pin, const uint8_t *seed, const uint8_t *payload, size_t size, const uint8_t *cert_der, size_t cert_len, const uint8_t *key_pkcs8, size_t key_len);
 // Read one v2 snapshot as unframed JSON, using the nonnegative session ID directly.
 char *tl_snapshot_v2_secure(int fd, const char *host, uint16_t port, const char *user, const char *pin, const uint8_t *seed, int64_t session_id, const uint8_t *cert_der, size_t cert_len, const uint8_t *key_pkcs8, size_t key_len);
 // Manage one session over pinned SSH. Remote credentials are never returned.

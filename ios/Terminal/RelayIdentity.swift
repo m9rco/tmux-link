@@ -252,6 +252,43 @@ struct TerminalTransport {
     try await read(client, target: -2)
   }
 
+  private struct NewSessionPayload: Encodable {
+    var name: String?
+    var directory: String?
+  }
+
+  static func createSession(_ client: ClientProfile, name: String? = nil, directory: String? = nil) async throws -> RemoteSession {
+    let payload = try JSONEncoder().encode(NewSessionPayload(name: name, directory: directory))
+    let data: Data
+    do {
+      data = try await runOneShot(client) { connection, worker in
+        connection.createSession(worker, payload: payload)
+      }
+    } catch let relay as RelayError {
+      throw RelayError(Self.localizedNewSessionError(relay.localizedDescription))
+    }
+    return try JSONDecoder().decode(RemoteSession.self, from: data)
+  }
+
+  private static func localizedNewSessionError(_ raw: String) -> String {
+    switch raw.trimmingCharacters(in: .whitespacesAndNewlines) {
+    case "new session unsupported":
+      return "远端主机的 tmux-link-agent 版本较旧，请升级后再新建会话。"
+    case "duplicate session":
+      return "已存在同名会话，请更换会话名称。"
+    case "directory not found":
+      return "指定的工作目录不存在或无法访问。"
+    case "invalid session name":
+      return "会话名称无效（不能包含 :、. 或控制字符，且不超过 64 字节）。"
+    case "invalid directory":
+      return "工作目录路径格式无效。"
+    case "new session unavailable":
+      return "新建会话失败，请检查远端 tmux 服务状态。"
+    default:
+      return raw
+    }
+  }
+
   static func attachedPane(_ client: ClientProfile, sessionID: Int64, attachPID: UInt32) async throws -> (id: Int64, instance: String) {
     let data = try await read(client, target: sessionID, contextPID: attachPID)
     let pane = try JSONDecoder().decode(AttachedPaneContext.self, from: data)
@@ -280,6 +317,15 @@ struct TerminalTransport {
   }
 
   private static func read(_ client: ClientProfile, target: Int64, contextPID: UInt32? = nil) async throws -> Data {
+    try await runOneShot(client) { connection, worker in
+      connection.run(worker, target: target, contextPID: contextPID)
+    }
+  }
+
+  private static func runOneShot(
+    _ client: ClientProfile,
+    invoke: @escaping (TerminalTransport, Int32) -> String?
+  ) async throws -> Data {
     try Task.checkCancellation()
     let connection = try TerminalTransport(client)
     var pair: [Int32] = [-1, -1]
@@ -294,7 +340,7 @@ struct TerminalTransport {
       // cooperative executor, including on devices with a small thread pool.
       async let message: String? = withCheckedContinuation { continuation in
         DispatchQueue.global(qos: .userInitiated).async {
-          continuation.resume(returning: connection.run(worker, target: target, contextPID: contextPID))
+          continuation.resume(returning: invoke(connection, worker))
         }
       }
       let data: Data = try await withCheckedThrowingContinuation { continuation in
@@ -315,6 +361,31 @@ struct TerminalTransport {
     } onCancel: {
       cancelHandle.cancel()
     }
+  }
+
+  func createSession(_ fd: Int32, payload: Data) -> String? {
+    let der = identity?.certificate ?? Data()
+    let pkcs8 = identity?.privateKey ?? Data()
+    let error = seed.withUnsafeBytes { (seedBytes: UnsafeRawBufferPointer) in
+      payload.withUnsafeBytes { (bodyBytes: UnsafeRawBufferPointer) in
+        der.withUnsafeBytes { (cert: UnsafeRawBufferPointer) in
+          pkcs8.withUnsafeBytes { (key: UnsafeRawBufferPointer) in
+            let seedPointer = seedBytes.bindMemory(to: UInt8.self).baseAddress!
+            let bodyPointer = payload.isEmpty ? nil : bodyBytes.bindMemory(to: UInt8.self).baseAddress
+            let certificate = der.isEmpty ? nil : cert.bindMemory(to: UInt8.self).baseAddress
+            let privateKey = pkcs8.isEmpty ? nil : key.bindMemory(to: UInt8.self).baseAddress
+            return tl_new_session_secure(
+              fd, endpoint, port, user, pin, seedPointer,
+              bodyPointer, bodyBytes.count,
+              certificate, cert.count, privateKey, key.count
+            )
+          }
+        }
+      }
+    }
+    guard let error else { return nil }
+    defer { tl_free_error(error) }
+    return String(cString: error)
   }
 
   // Rust owns the supplied descriptor until return, on both success and error.

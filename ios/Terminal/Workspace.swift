@@ -49,6 +49,10 @@ enum SessionDirectory {
   static func fetch(_ client: ClientProfile) async throws -> [RemoteSession] {
     try await TerminalTransport.list(client)
   }
+
+  static func create(_ client: ClientProfile, name: String?, directory: String?) async throws -> RemoteSession {
+    try await TerminalTransport.createSession(client, name: name, directory: directory)
+  }
 }
 
 final class ProfileStore: ObservableObject {
@@ -539,6 +543,17 @@ final class SessionListModel: ObservableObject {
     return sessions.contains(where: { $0.activitySignal == .observing || $0.activitySignal == .running }) ? .seconds(4) : .seconds(8)
   }
 
+  func insert(_ session: RemoteSession) {
+    var row = session
+    row.activitySample = nil
+    var next = sessions.filter { $0.id != row.id }
+    next.append(row)
+    next.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    sessions = next
+    if failure != nil { failure = nil }
+    lastSynced = Date()
+  }
+
   func matching(_ query: String) -> [RemoteSession] {
     let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !term.isEmpty else { return sessions }
@@ -554,11 +569,24 @@ private struct Sessions: View {
   let client: ClientProfile
   @StateObject private var directory = SessionListModel()
   @State private var onScreen = false
+  @State private var creatingSession = false
+  @State private var createdSession: RemoteSession?
 
   private var observing: Bool {
     onScreen && workspaceAvailable
   }
   private var retrying: Bool { observing && directory.failure != nil }
+  private var recentDirectories: [String] {
+    var seen = Set<String>()
+    var out: [String] = []
+    for session in directory.sessions {
+      guard let dir = session.directory?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !dir.isEmpty, seen.insert(dir).inserted else { continue }
+      out.append(dir)
+      if out.count >= 6 { break }
+    }
+    return out
+  }
 
   var body: some View {
     List {
@@ -579,6 +607,12 @@ private struct Sessions: View {
             NavigationLink("打开兼容终端") { TerminalView(client: client, session: nil) }
           } else {
             Text("暂无会话").foregroundStyle(.secondary)
+            Button {
+              creatingSession = true
+            } label: {
+              Label("新建 tmux 会话", systemImage: "plus")
+            }
+            .accessibilityIdentifier("sessions.create.empty")
           }
         }
         ForEach(directory.sessions) { session in
@@ -619,9 +653,34 @@ private struct Sessions: View {
       .navigationBarTitleDisplayMode(.inline)
       .refreshable { await refresh() }
       .toolbar {
-        Button { Task { await refresh() } } label: {
-          Image(systemName: "arrow.clockwise")
-        }.disabled(directory.loading).accessibilityLabel("刷新会话")
+        ToolbarItemGroup(placement: .navigationBarTrailing) {
+          Button { creatingSession = true } label: {
+            Image(systemName: "plus")
+          }
+          .accessibilityLabel("新建会话")
+          .accessibilityIdentifier("sessions.create")
+          Button { Task { await refresh() } } label: {
+            Image(systemName: "arrow.clockwise")
+          }.disabled(directory.loading).accessibilityLabel("刷新会话")
+        }
+      }
+      .sheet(isPresented: $creatingSession) {
+        NewSessionSheet(client: client, recentDirectories: recentDirectories) { created, openNow in
+          directory.insert(created)
+          if openNow {
+            createdSession = created
+          }
+        }
+      }
+      .navigationDestination(
+        isPresented: Binding(
+          get: { createdSession != nil },
+          set: { if !$0 { createdSession = nil } }
+        )
+      ) {
+        if let created = createdSession {
+          TerminalView(client: client, session: created)
+        }
       }
       .onAppear { onScreen = true }
       .onDisappear { onScreen = false }
@@ -643,6 +702,126 @@ private struct Sessions: View {
 
   @MainActor private func refresh(quietly: Bool = false) async {
     _ = await directory.refresh(client, quietly: quietly)
+  }
+}
+
+private struct NewSessionSheet: View {
+  @Environment(\.dismiss) private var dismiss
+  let client: ClientProfile
+  let recentDirectories: [String]
+  let onCreated: (RemoteSession, Bool) -> Void
+
+  @State private var name = ""
+  @State private var directory = ""
+  @State private var openImmediately = true
+  @State private var submitting = false
+  @State private var errorMessage: String?
+
+  var body: some View {
+    NavigationStack {
+      Form {
+        Section {
+          TextField("会话名称（留空自动编号）", text: $name)
+            .font(.body.monospaced())
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .disabled(submitting)
+          TextField("工作目录（留空使用主目录，如 ~/work）", text: $directory)
+            .font(.body.monospaced())
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .disabled(submitting)
+          Toggle("创建后立即打开终端", isOn: $openImmediately)
+            .disabled(submitting)
+        } header: {
+          Text("新建 tmux 会话")
+        } footer: {
+          Text("会话名称不能包含 : 或 .；留空时由 tmux 自动分配编号。")
+        }
+
+        if !recentDirectories.isEmpty {
+          Section("快速选择已有目录") {
+            ForEach(recentDirectories, id: \.self) { dir in
+              Button {
+                directory = dir
+                errorMessage = nil
+              } label: {
+                HStack(spacing: 8) {
+                  Image(systemName: directory == dir ? "checkmark.circle.fill" : "folder")
+                    .foregroundStyle(directory == dir ? mint : .secondary)
+                  Text(dir)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                }
+              }
+              .disabled(submitting)
+            }
+          }
+        }
+
+        if let errorMessage {
+          Section {
+            Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+              .font(.footnote)
+              .foregroundStyle(.orange)
+          }
+        }
+      }
+      .navigationTitle("新建会话")
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) {
+          Button("取消") { dismiss() }
+            .disabled(submitting)
+        }
+        ToolbarItem(placement: .confirmationAction) {
+          if submitting {
+            ProgressView()
+          } else {
+            Button("创建") {
+              Task { await submit() }
+            }
+            .fontWeight(.semibold)
+            .accessibilityIdentifier("sessions.create.confirm")
+          }
+        }
+      }
+    }
+    .preferredColorScheme(.dark)
+    .tint(mint)
+    .interactiveDismissDisabled(submitting)
+  }
+
+  @MainActor
+  private func submit() async {
+    errorMessage = nil
+    let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    let trimmedDirectory = directory.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !trimmedName.isEmpty {
+      if trimmedName.utf8.count > 64 || trimmedName.contains(":") || trimmedName.contains(".")
+        || trimmedName.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
+      {
+        errorMessage = "会话名称无效（不能包含 :、. 或控制字符，且不超过 64 字节）。"
+        return
+      }
+    }
+    submitting = true
+    defer { submitting = false }
+    do {
+      let created = try await SessionDirectory.create(
+        client,
+        name: trimmedName.isEmpty ? nil : trimmedName,
+        directory: trimmedDirectory.isEmpty ? nil : trimmedDirectory
+      )
+      dismiss()
+      onCreated(created, openImmediately)
+    } catch is CancellationError {
+      return
+    } catch {
+      errorMessage = error.localizedDescription
+    }
   }
 }
 
